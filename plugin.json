@@ -1,0 +1,12 @@
+{
+  "name": "quota-lens",
+  "displayName": "QuotaLens — Quota & API Monitor",
+  "version": "1.0.0",
+  "description": "Safely monitor Antigravity local token/cost usage, rolling quota pace, and attached external AI API quotas, balances, and rate limits (Gemini, OpenRouter, DeepSeek, OpenAI, Anthropic, Groq, Custom).",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Mở bảng điều khiển QuotaLens để xem quota và API",
+    "Tóm tắt token, chi phí hôm nay và trạng thái các API đang gắn",
+    "Kiểm tra tốc độ tiêu thụ quota 5 giờ và 7 ngày gần nhất"
+  ]
+}

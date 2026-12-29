@@ -1,0 +1,15 @@
+node_modules/
+dist/
+release/
+.data/
+.env
+.env.*
+*.log
+*.pid
+*.key
+.vault.key
+providers.enc.json
+proxy-usage.jsonl
+.DS_Store
+Thumbs.db
+

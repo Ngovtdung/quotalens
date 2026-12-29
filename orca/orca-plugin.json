@@ -1,0 +1,108 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "quota-lens",
+  "name": "QuotaLens — API & Quota Monitor",
+  "version": "1.0.0",
+  "description": "Monitor external AI API balances, rate limits, spend, and local quota burn rate inside Orca with an encrypted key vault and opt-in loopback metering proxy.",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "pluginApi": 1,
+  "main": "main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "dashboard",
+        "title": "QuotaLens",
+        "icon": "gauge",
+        "entry": "panel.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "api-quota",
+        "text": "API Quota",
+        "icon": "gauge",
+        "tone": "neutral",
+        "tooltip": "QuotaLens — Click to sync attached API balances & rate limits",
+        "command": "quotalens.syncAll"
+      }
+    ],
+    "commands": [
+      {
+        "id": "quotalens.syncAll",
+        "title": "QuotaLens: Sync All Attached APIs",
+        "when": "global"
+      },
+      {
+        "id": "quotalens.toggleProxy",
+        "title": "QuotaLens: Toggle Local Metering Proxy",
+        "when": "global"
+      },
+      {
+        "id": "quotalens.summary",
+        "title": "QuotaLens: Show API & Quota Summary",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "currency",
+        "title": "Display Currency",
+        "description": "Currency used for cost and budget display.",
+        "type": "string",
+        "default": "USD",
+        "enum": ["USD", "VND", "EUR", "JPY", "CNY", "GBP"],
+        "enumLabels": ["USD ($)", "VND (₫)", "EUR (€)", "JPY (¥)", "CNY (¥)", "GBP (£)"]
+      },
+      {
+        "key": "autoSyncIntervalSec",
+        "title": "Auto-Sync Interval (seconds)",
+        "description": "How often QuotaLens polls enabled API balance/health endpoints (0 = manual only).",
+        "type": "integer",
+        "default": 300,
+        "minimum": 0,
+        "maximum": 86400
+      },
+      {
+        "key": "proxyPort",
+        "title": "Loopback Metering Proxy Port",
+        "description": "Local 127.0.0.1 port used when the opt-in metering proxy is enabled.",
+        "type": "integer",
+        "default": 4319,
+        "minimum": 1024,
+        "maximum": 65535
+      },
+      {
+        "key": "alertWarnPct",
+        "title": "Warning Alert Threshold (%)",
+        "description": "Show warning status when quota or budget consumption reaches this percentage.",
+        "type": "integer",
+        "default": 75,
+        "minimum": 10,
+        "maximum": 95
+      },
+      {
+        "key": "alertCriticalPct",
+        "title": "Critical Alert Threshold (%)",
+        "description": "Show critical status and send a desktop notification when usage reaches this percentage.",
+        "type": "integer",
+        "default": 90,
+        "minimum": 15,
+        "maximum": 100
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" },
+    { "kind": "history:read" }
+  ]
+}

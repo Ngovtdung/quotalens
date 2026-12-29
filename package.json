@@ -1,0 +1,25 @@
+{
+  "name": "quota-lens",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Safe, comprehensive Antigravity local usage & multi-provider AI API quota monitor (MCP App plugin).",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "install-plugin": "node scripts/build.mjs && node scripts/install-plugin.mjs",
+    "pack": "node scripts/build.mjs && node scripts/pack-releases.mjs",
+    "verify": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

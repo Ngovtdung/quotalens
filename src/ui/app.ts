@@ -2323,6 +2323,24 @@ document.addEventListener('mouseleave', (ev) => {
   if (tip) tip.classList.remove('is-visible');
 }, true);
 
+function isDashboardUnchanged(cur: DashboardPayload | null, incoming: DashboardPayload): boolean {
+  if (!cur) return false;
+  return (
+    cur.range === incoming.range &&
+    cur.sourceFilter === incoming.sourceFilter &&
+    cur.kpis.totalSteps === incoming.kpis.totalSteps &&
+    cur.kpis.totalTokens === incoming.kpis.totalTokens &&
+    cur.kpis.costUsd === incoming.kpis.costUsd &&
+    cur.proxy.running === incoming.proxy.running &&
+    cur.proxy.port === incoming.proxy.port &&
+    cur.providers.length === incoming.providers.length &&
+    cur.alerts.length === incoming.alerts.length &&
+    cur.latestSession?.lastAt === incoming.latestSession?.lastAt &&
+    cur.antigravityGateway?.enabled === incoming.antigravityGateway?.enabled &&
+    cur.antigravityGateway?.url === incoming.antigravityGateway?.url
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Dual-Host Lifecycle (Antigravity MCP App + Orca Isolated Panel)
 // ---------------------------------------------------------------------------
@@ -2362,20 +2380,7 @@ async function boot(): Promise<void> {
         if (incoming.range !== state.range || incoming.sourceFilter !== state.sourceFilter) {
           return;
         }
-        const cur = state.dashboard;
-        if (
-          cur &&
-          cur.kpis.totalSteps === incoming.kpis.totalSteps &&
-          cur.kpis.totalTokens === incoming.kpis.totalTokens &&
-          cur.kpis.costUsd === incoming.kpis.costUsd &&
-          cur.proxy.running === incoming.proxy.running &&
-          cur.proxy.port === incoming.proxy.port &&
-          cur.providers.length === incoming.providers.length &&
-          cur.alerts.length === incoming.alerts.length &&
-          cur.latestSession?.lastAt === incoming.latestSession?.lastAt &&
-          cur.antigravityGateway?.enabled === incoming.antigravityGateway?.enabled &&
-          cur.antigravityGateway?.url === incoming.antigravityGateway?.url
-        ) {
+        if (isDashboardUnchanged(state.dashboard, incoming)) {
           return;
         }
         state.dashboard = incoming;
@@ -2394,6 +2399,43 @@ async function boot(): Promise<void> {
       }
     } else {
       render();
+    }
+
+    // Quiet 15s live auto-refresh on Antigravity (Orca already pushes via worker timer)
+    if (bridge.host !== 'orca') {
+      let pollInFlight = false;
+      window.setInterval(() => {
+        if (
+          pollInFlight ||
+          document.visibilityState !== 'visible' ||
+          state.modal ||
+          state.busy ||
+          state.syncingAll ||
+          state.syncingProviderId
+        ) {
+          return;
+        }
+        pollInFlight = true;
+        const reqRange = state.range;
+        const reqSource = state.sourceFilter;
+        void bridge
+          .callTool('ql_get_dashboard', { range: reqRange, sourceFilter: reqSource })
+          .then((res) => {
+            if (res.isError) return;
+            const sc = (res.structuredContent ?? null) as Record<string, unknown> | null;
+            const incoming = sc?.dashboard as DashboardPayload | undefined;
+            if (!incoming) return;
+            if (incoming.range !== state.range || incoming.sourceFilter !== state.sourceFilter) return;
+            if (state.modal || state.busy || isDashboardUnchanged(state.dashboard, incoming)) return;
+            state.dashboard = incoming;
+            document.documentElement.lang = state.dashboard.settings.locale;
+            render();
+          })
+          .catch(() => {})
+          .finally(() => {
+            pollInFlight = false;
+          });
+      }, 15_000);
     }
   } catch (err) {
     const root = document.getElementById('app');

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -51,3 +52,21 @@ if (existsSync(stale)) {
 }
 
 console.log(`[install-plugin] Installed QuotaLens plugin to: ${targetDir}`);
+
+if (!process.argv.includes('--skip-orca')) {
+  const res = spawnSync('orca', ['plugin', 'update', 'local.quota-lens'], {
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+    timeout: 10_000,
+  });
+  if (res.status === 0) {
+    console.log('[install-plugin] Auto-updated Orca plugin: local.quota-lens');
+  } else {
+    const out = `${res.stdout || ''} ${res.stderr || ''}`.trim();
+    if (out.includes("isn't running") || res.error) {
+      console.log('[install-plugin] Orca not running (skipped live Orca plugin update).');
+    } else if (out) {
+      console.log(`[install-plugin] Orca plugin update note: ${out.split(/\r?\n/)[0]}`);
+    }
+  }
+}

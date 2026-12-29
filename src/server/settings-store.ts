@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DEFAULT_FX_RATES, PLAN_PRESETS } from '../shared/pricing-catalog.js';
 import type { CurrencyCode, PoolCalibration, QuotaPoolStatus, UserSettings } from '../shared/types.js';
@@ -131,13 +131,31 @@ export function sanitizeSettings(raw: Partial<UserSettings> | null | undefined):
 export class SettingsStore {
   private readonly filePath: string;
   private current: UserSettings;
+  private fileSig = '';
 
   constructor(dataDir: string) {
     this.filePath = join(dataDir, 'settings.json');
     this.current = this.load();
   }
 
+  private getFileSig(): string {
+    try {
+      const st = statSync(this.filePath);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return '';
+    }
+  }
+
+  private syncFromDiskIfChanged(): void {
+    const sig = this.getFileSig();
+    if (sig && sig !== this.fileSig) {
+      this.current = this.load();
+    }
+  }
+
   private load(): UserSettings {
+    this.fileSig = this.getFileSig();
     if (!existsSync(this.filePath)) return createDefaultSettings();
     try {
       const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<UserSettings>;
@@ -148,10 +166,12 @@ export class SettingsStore {
   }
 
   get(): UserSettings {
+    this.syncFromDiskIfChanged();
     return structuredClone(this.current);
   }
 
   update(patch: Partial<UserSettings>): UserSettings {
+    this.syncFromDiskIfChanged();
     const merged: Partial<UserSettings> = {
       ...this.current,
       ...patch,
@@ -164,10 +184,12 @@ export class SettingsStore {
     };
     this.current = sanitizeSettings(merged);
     writeJsonAtomic(this.filePath, this.current);
-    return this.get();
+    this.fileSig = this.getFileSig();
+    return structuredClone(this.current);
   }
 
   setCalibration(poolId: QuotaPoolStatus['id'], cal: PoolCalibration | null): UserSettings {
+    this.syncFromDiskIfChanged();
     const nextCals = { ...this.current.calibrations };
     if (cal === null) {
       delete nextCals[poolId];
@@ -176,6 +198,7 @@ export class SettingsStore {
     }
     this.current = sanitizeSettings({ ...this.current, calibrations: nextCals });
     writeJsonAtomic(this.filePath, this.current);
-    return this.get();
+    this.fileSig = this.getFileSig();
+    return structuredClone(this.current);
   }
 }

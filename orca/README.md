@@ -6,7 +6,8 @@ API-first quota, balance, rate-limit, and spend monitor built natively for **Orc
 
 - **Live Status Bar Item (`api-quota`)**: Shows your tightest live API balance or budget utilization and today's metered request count directly in Orca's status bar. Click it to sync all attached APIs immediately.
 - **API & Proxy Sidebar Panel**: Manage **Google Gemini API (AI Studio)**, **OpenRouter**, **DeepSeek**, **OpenAI** (with optional Admin Key for Org Costs), **Anthropic** (with optional Admin Key for Cost Reports), **Groq**, and **Custom OpenAI-Compatible APIs** (Mistral, xAI, Together, LiteLLM, Ollama/vLLM…).
-- **Encrypted Key Vault**: All API keys are encrypted locally with **AES-256-GCM** (`providers.enc.json` inside QuotaLens's private data folder) and masked in the UI.
+- **Shared Vault & Proxy with Antigravity**: When QuotaLens is also installed in Google Antigravity, Orca automatically shares the same encrypted vault, usage ledger, and `127.0.0.1:4319` proxy (no need to re-enter API keys or use a second port). Falls back to Orca's own data directory if Antigravity is not installed.
+- **Encrypted Key Vault**: All API keys are encrypted locally with **AES-256-GCM** (`providers.enc.json`) and masked in the UI.
 - **Opt-In Local Metering Proxy (`127.0.0.1:4319`)**: Disabled by default. When enabled, never logs prompt or response bodies — only measures exact tokens (JSON & SSE streaming), TTFT, `tok/s`, estimated cost, and live upstream `x-ratelimit-*` / `anthropic-ratelimit-*` headers.
 - **One-Click Env Copy for Orca Agents**: Copy ready-to-paste `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` snippets into Orca's **Settings → Secrets & Environment** or `orca.yaml`.
 - **Native File Export & Theme Sync**: Exports Markdown, CSV, and JSON via Orca's native `Save As` dialog and automatically follows Orca's active light/dark `--orca-*` theme tokens.

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -311,5 +311,39 @@ test('Release installer artifacts exist and are non-empty for both Antigravity a
   for (const f of expectedFiles) {
     assert.ok(existsSync(f), `Missing release artifact: ${f}`);
     assert.ok(statSync(f).size > 0, `Empty release artifact: ${f}`);
+  }
+});
+
+test('resolveOrcaDataDir shares Antigravity plugin_data when present and falls back otherwise', async () => {
+  const workerPath = join(ORCA_DIR, 'main.mjs');
+  const workerMod = await import(pathToFileURL(workerPath).href);
+  const tmpGem = makeTempDir('quotalens-gem-');
+  const tmpOrca = makeTempDir('quotalens-orca-user-');
+  const prevGem = process.env.ANTIGRAVITY_GEMINI_DIR;
+  const prevOrca = process.env.ORCA_USER_DATA_PATH;
+  const prevData = process.env.QUOTALENS_DATA_DIR;
+
+  try {
+    delete process.env.QUOTALENS_DATA_DIR;
+    process.env.ANTIGRAVITY_GEMINI_DIR = tmpGem;
+    process.env.ORCA_USER_DATA_PATH = tmpOrca;
+
+    // Without Antigravity quota-lens installed, falls back to Orca user data dir
+    assert.equal(workerMod.resolveOrcaDataDir(), join(tmpOrca, 'quotalens-data'));
+
+    // Once Antigravity plugin_data/quota-lens has .vault.key, Orca shares it automatically
+    const sharedDir = join(tmpGem, 'antigravity', 'plugin_data', 'quota-lens');
+    mkdirSync(sharedDir, { recursive: true });
+    writeFileSync(join(sharedDir, '.vault.key'), '0'.repeat(64), 'utf8');
+    assert.equal(workerMod.resolveOrcaDataDir(), sharedDir);
+  } finally {
+    if (prevGem === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR;
+    else process.env.ANTIGRAVITY_GEMINI_DIR = prevGem;
+    if (prevOrca === undefined) delete process.env.ORCA_USER_DATA_PATH;
+    else process.env.ORCA_USER_DATA_PATH = prevOrca;
+    if (prevData === undefined) delete process.env.QUOTALENS_DATA_DIR;
+    else process.env.QUOTALENS_DATA_DIR = prevData;
+    rmSync(tmpGem, { recursive: true, force: true });
+    rmSync(tmpOrca, { recursive: true, force: true });
   }
 });

@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PROVIDER_PRESETS } from '../shared/pricing-catalog.js';
@@ -12,7 +12,7 @@ import type {
   SourceFilter,
   UserSettings,
 } from '../shared/types.js';
-import { MeteringProxyServer } from '../server/metering-proxy.js';
+import { MeteringProxyServer, stopDetachedProxyIfOwned } from '../server/metering-proxy.js';
 import { syncAllEnabledProviders, syncSingleProvider, type FetchFn } from '../server/provider-sync.js';
 import { ProviderVault } from '../server/provider-vault.js';
 import { buildDashboardPayload, computeQuotaPools } from '../server/quota-engine.js';
@@ -95,10 +95,20 @@ const MIRRORED_SETTING_KEYS = [
 
 let activeRuntime: OrcaWorkerRuntime | null = null;
 
-function resolveOrcaDataDir(explicitDir?: string): string {
+export function resolveOrcaDataDir(explicitDir?: string): string {
   if (explicitDir && explicitDir.trim()) return resolve(explicitDir);
   if (process.env.QUOTALENS_DATA_DIR && !process.env.QUOTALENS_DATA_DIR.includes('${')) {
     return resolve(process.env.QUOTALENS_DATA_DIR);
+  }
+  // Automatically share QuotaLens vault, usage ledger, and proxy settings with Antigravity when present
+  const geminiRoot = process.env.ANTIGRAVITY_GEMINI_DIR || join(homedir(), '.gemini');
+  const sharedAgyDir = join(geminiRoot, 'antigravity', 'plugin_data', 'quota-lens');
+  if (
+    existsSync(join(sharedAgyDir, 'providers.enc.json')) ||
+    existsSync(join(sharedAgyDir, '.vault.key')) ||
+    existsSync(join(geminiRoot, 'config', 'plugins', 'quota-lens'))
+  ) {
+    return sharedAgyDir;
   }
   const base = process.env.ORCA_USER_DATA_PATH || join(homedir(), '.quotalens');
   return join(base, 'quotalens-data');
@@ -658,6 +668,9 @@ export async function createOrcaWorkerRuntime(
         settingsStore.update({ proxyEnabled: true, proxyPort: targetPort });
         await mirrorSettingsToHost({ proxyPort: targetPort });
       } else {
+        if (proxy.isExternalRunning()) {
+          await stopDetachedProxyIfOwned(dataDir, targetPort);
+        }
         await proxy.stop();
         settingsStore.update({ proxyEnabled: false, proxyPort: targetPort });
       }
@@ -715,6 +728,9 @@ export async function createOrcaWorkerRuntime(
     orca.commands.register('quotalens.toggleProxy', async () => {
       const cur = settingsStore.get();
       if (proxy.getStatus(cur.proxyEnabled, cur.proxyPort).running) {
+        if (proxy.isExternalRunning()) {
+          await stopDetachedProxyIfOwned(dataDir, cur.proxyPort);
+        }
         await proxy.stop();
         settingsStore.update({ proxyEnabled: false });
         syncProxyPollTimer();

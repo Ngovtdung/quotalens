@@ -150,6 +150,11 @@ test('Orca release manifest strictly complies with v2 schema and asset requireme
   assert.ok(html.includes('hm-cell'), 'Missing fixed-pixel CSS grid heatmap');
   assert.equal(/--font-sans\s*:\s*var\([^;]*--font-sans/.test(html), false, 'Cyclic --font-sans definition breaks typography');
   assert.equal(/--font-mono\s*:\s*var\([^;]*--font-mono/.test(html), false, 'Cyclic --font-mono definition breaks monospace font');
+  assert.equal(
+    /--accent-primary:\s*var\(--orca-primary/.test(html),
+    false,
+    'Accent color must not inherit monochrome --orca-primary (breaks dark-theme primary button contrast)'
+  );
   const scriptMatch = html.match(/<script>\n([\s\S]*?)\n<\/script>/);
   assert.ok(scriptMatch && scriptMatch[1].length > 5000);
   assert.doesNotThrow(() => new vm.Script(scriptMatch[1]));

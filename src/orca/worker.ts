@@ -12,7 +12,19 @@ import type {
   SourceFilter,
   UserSettings,
 } from '../shared/types.js';
-import { MeteringProxyServer, stopDetachedProxyIfOwned } from '../server/metering-proxy.js';
+import {
+  applyAntigravityGatewayForProvider,
+  applyAntigravityGatewayHub,
+  disableAntigravityGateway,
+  readAntigravityGatewayState,
+  resolveAntigravityConfigPath,
+  resolveWireProtocolForKind,
+} from '../server/antigravity-gateway.js';
+import {
+  MeteringProxyServer,
+  probeQuotaLensProxyHealth,
+  stopDetachedProxyIfOwned,
+} from '../server/metering-proxy.js';
 import { syncAllEnabledProviders, syncSingleProvider, type FetchFn } from '../server/provider-sync.js';
 import { ProviderVault } from '../server/provider-vault.js';
 import { buildDashboardPayload, computeQuotaPools } from '../server/quota-engine.js';
@@ -60,6 +72,7 @@ export interface OrcaWorkerApi {
 
 export interface OrcaWorkerOptions {
   dataDir?: string;
+  geminiDir?: string;
   fetchFn?: FetchFn;
   extraTranscriptDirs?: string[];
   nowFn?: () => number;
@@ -377,6 +390,10 @@ export async function createOrcaWorkerRuntime(
     if (orcaSessions && orcaSessions.length > 0) {
       payload.orcaSessions = orcaSessions;
     }
+    const agyCfgPath = resolveAntigravityConfigPath(opts.geminiDir);
+    if (existsSync(agyCfgPath)) {
+      payload.antigravityGateway = readAntigravityGatewayState(opts.geminiDir);
+    }
     return payload;
   };
 
@@ -462,10 +479,14 @@ export async function createOrcaWorkerRuntime(
     return dashboard;
   };
 
-  // Boot: pull host settings, optionally start proxy, schedule timers, update status bar
+  // Boot: pull host settings, optionally start/adopt proxy, schedule timers, update status bar
   await mergeHostSettings();
   const initialSettings = settingsStore.get();
-  if (initialSettings.proxyEnabled) {
+  const shouldAdoptExisting =
+    !initialSettings.proxyEnabled &&
+    initialSettings.proxyPort > 0 &&
+    Boolean((await probeQuotaLensProxyHealth(initialSettings.proxyPort))?.ok);
+  if (initialSettings.proxyEnabled || shouldAdoptExisting) {
     try {
       await proxy.start(initialSettings.proxyPort);
     } catch (err) {
@@ -614,6 +635,18 @@ export async function createOrcaWorkerRuntime(
         await syncSingleProvider(vault, record.id, fetchFn);
       }
 
+      if (args.activateInAntigravity === true && record.enabled) {
+        resolveWireProtocolForKind(record.kind);
+        const port = settingsStore.get().proxyPort || 4319;
+        await proxy.start(port);
+        settingsStore.update({ proxyEnabled: true, proxyPort: port });
+        syncProxyPollTimer();
+        applyAntigravityGatewayForProvider(record, port, {
+          defaultModelId: typeof args.defaultModelId === 'string' ? args.defaultModelId : undefined,
+          geminiDir: opts.geminiDir,
+        });
+      }
+
       const dashboard = await publishMutation({
         range: (args.range as RangeId | undefined) || '7d',
         sourceFilter: (args.sourceFilter as SourceFilter | undefined) || 'all',
@@ -629,7 +662,63 @@ export async function createOrcaWorkerRuntime(
   disposables.push(
     orca.panels.handle('ql_delete_provider', async (input) => {
       const args = (input || {}) as { id?: string; range?: RangeId; sourceFilter?: SourceFilter };
-      if (args.id) vault.deleteProvider(args.id);
+      if (args.id) {
+        const agyCfgPath = resolveAntigravityConfigPath(opts.geminiDir);
+        if (existsSync(agyCfgPath)) {
+          const gw = readAntigravityGatewayState(opts.geminiDir);
+          if (gw.enabled && gw.activeProviderId === args.id) {
+            disableAntigravityGateway(opts.geminiDir);
+          }
+        }
+        vault.deleteProvider(args.id);
+      }
+      const dashboard = await publishMutation({
+        range: args.range || '7d',
+        sourceFilter: args.sourceFilter || 'all',
+      });
+      return { dashboard };
+    })
+  );
+
+  disposables.push(
+    orca.panels.handle('ql_set_antigravity_gateway', async (input) => {
+      const args = (input || {}) as {
+        enabled?: boolean;
+        mode?: 'provider' | 'hub';
+        providerId?: string;
+        defaultModelId?: string;
+        range?: RangeId;
+        sourceFilter?: SourceFilter;
+      };
+      if (args.enabled) {
+        const port = settingsStore.get().proxyPort || 4319;
+        if (args.mode === 'hub') {
+          const eligible = vault.listRaw().filter((p) => p.enabled && p.kind !== 'anthropic');
+          if (eligible.length === 0) {
+            throw new Error('Cần ít nhất 1 API tương thích OpenAI hoặc Gemini đang bật để chạy chế độ Multi-API Hub.');
+          }
+          await proxy.start(port);
+          settingsStore.update({ proxyEnabled: true, proxyPort: port });
+          syncProxyPollTimer();
+          applyAntigravityGatewayHub(port, {
+            defaultModelId: args.defaultModelId,
+            geminiDir: opts.geminiDir,
+          });
+        } else {
+          const rec = args.providerId ? vault.getRaw(args.providerId) : null;
+          if (!rec) throw new Error('Provider not found.');
+          resolveWireProtocolForKind(rec.kind);
+          await proxy.start(port);
+          settingsStore.update({ proxyEnabled: true, proxyPort: port });
+          syncProxyPollTimer();
+          applyAntigravityGatewayForProvider(rec, port, {
+            defaultModelId: args.defaultModelId,
+            geminiDir: opts.geminiDir,
+          });
+        }
+      } else {
+        disableAntigravityGateway(opts.geminiDir);
+      }
       const dashboard = await publishMutation({
         range: args.range || '7d',
         sourceFilter: args.sourceFilter || 'all',

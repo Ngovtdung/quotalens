@@ -273,6 +273,50 @@ export function getRangeCutoffMs(range: RangeId, nowMs = Date.now()): number {
   return 0;
 }
 
+/**
+ * When Antigravity routes through QuotaLens's local metering proxy, the same LLM turn is recorded
+ * both in Antigravity's transcript.jsonl (source: 'local') and proxy-usage.jsonl (source: 'proxy').
+ * Match 1-to-1 within ±120s by exact outputTokens and close totalTokens so we never double-count
+ * tokens/cost or falsely charge external API calls against local subscription quota pools.
+ */
+export function deduplicateLocalProxyOverlap(
+  localSteps: UsageStepRecord[],
+  proxySteps: UsageStepRecord[]
+): UsageStepRecord[] {
+  if (localSteps.length === 0 || proxySteps.length === 0) return localSteps;
+  const matchedProxy = new Uint8Array(proxySteps.length);
+  const pureLocal: UsageStepRecord[] = [];
+
+  for (const l of localSteps) {
+    let isOverlap = false;
+    if (l.outputTokens > 0) {
+      let bestIdx = -1;
+      let bestDelta = Infinity;
+      for (let i = 0; i < proxySteps.length; i++) {
+        if (matchedProxy[i]) continue;
+        const p = proxySteps[i];
+        if (p.outputTokens !== l.outputTokens) continue;
+        const dt = Math.abs(l.createdAtMs - p.createdAtMs);
+        if (dt > 120_000) continue;
+        const maxTok = Math.max(l.totalTokens, p.totalTokens);
+        const tokTol = Math.max(2000, Math.round(maxTok * 0.05));
+        if (Math.abs(l.totalTokens - p.totalTokens) > tokTol) continue;
+        if (dt < bestDelta) {
+          bestDelta = dt;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx !== -1) {
+        matchedProxy[bestIdx] = 1;
+        isOverlap = true;
+      }
+    }
+    if (!isOverlap) pureLocal.push(l);
+  }
+
+  return pureLocal;
+}
+
 export function buildDashboardPayload(params: {
   localSteps: UsageStepRecord[];
   proxySteps: UsageStepRecord[];
@@ -296,10 +340,11 @@ export function buildDashboardPayload(params: {
     nowMs = Date.now(),
   } = params;
 
-  const combinedAll = [...localSteps, ...proxySteps].sort((a, b) => a.createdAtMs - b.createdAtMs);
+  const pureLocalSteps = deduplicateLocalProxyOverlap(localSteps, proxySteps);
+  const combinedAll = [...pureLocalSteps, ...proxySteps].sort((a, b) => a.createdAtMs - b.createdAtMs);
   const sourceSteps =
     sourceFilter === 'local'
-      ? localSteps
+      ? pureLocalSteps
       : sourceFilter === 'proxy'
         ? proxySteps
         : combinedAll;
@@ -544,8 +589,8 @@ export function buildDashboardPayload(params: {
   const latestSession = allSessions[0] ?? null;
   const sessions = buildSessions(filteredSteps).slice(0, 30);
 
-  // Quota Pools (always derived from local Antigravity transcripts)
-  const quotaPools = computeQuotaPools(localSteps, settings, nowMs);
+  // Quota Pools (derived strictly from pure local Antigravity subscription traffic, excluding proxy-routed calls)
+  const quotaPools = computeQuotaPools(pureLocalSteps, settings, nowMs);
 
   // Alerts across both quota pools and attached external APIs
   const alerts: DashboardPayload['alerts'] = [];
@@ -645,7 +690,7 @@ export function buildDashboardPayload(params: {
     scanMeta: {
       scannedDirs: scanMeta.scannedDirs,
       transcriptFiles: scanMeta.transcriptFiles,
-      totalLocalSteps: localSteps.length,
+      totalLocalSteps: pureLocalSteps.length,
       totalProxySteps: proxySteps.length,
       scanDurationMs: scanMeta.scanDurationMs,
     },

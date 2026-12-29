@@ -16,9 +16,11 @@ import {
   ProviderVault,
   applyAntigravityGatewayForProvider,
   applyAntigravityGatewayHub,
+  buildDashboardPayload,
   computeQuotaPools,
   computeStepCostUsd,
   createQuotaLensRuntime,
+  deduplicateLocalProxyOverlap,
   disableAntigravityGateway,
   extractDotPath,
   extractUsageFromPayload,
@@ -954,4 +956,103 @@ test('MeteringProxyServer /hub aggregates multiple providers and routes chat com
     ]);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('deduplicateLocalProxyOverlap eliminates double-counting when Antigravity routes through QuotaLens proxy', () => {
+  const nowMs = Date.parse('2026-12-29T10:00:00Z');
+  const sharedLocal = {
+    id: 'local:s1:1',
+    source: 'local',
+    client: 'Antigravity',
+    sessionId: 's1',
+    sessionTitle: 'Session 1',
+    stepIndex: 1,
+    type: 'CHAT_MODEL',
+    status: 'DONE',
+    createdAt: new Date(nowMs).toISOString(),
+    createdAtMs: nowMs,
+    durationSec: 5,
+    durationEstimated: false,
+    ttftMs: null,
+    tps: 60,
+    modelId: 'gemini-4-neon-high',
+    modelShort: 'neon-4-high',
+    family: 'Gemini',
+    inputTokens: 10000,
+    cacheReadTokens: 90000,
+    contextTokens: 100000,
+    outputTokens: 300,
+    thinkingEstTokens: 0,
+    totalTokens: 100300,
+    cacheHitRate: 0.9,
+    costUsd: 0.048,
+    cacheSavingsUsd: 0.25,
+    contextLimit: 1000000,
+    contextPct: 10,
+    isCompaction: false,
+    anomalies: [],
+  };
+  const pureLocal = {
+    ...sharedLocal,
+    id: 'local:s1:2',
+    createdAt: new Date(nowMs - 600_000).toISOString(),
+    createdAtMs: nowMs - 600_000,
+    outputTokens: 450,
+    totalTokens: 50450,
+    costUsd: 0.025,
+  };
+  const matchingProxy = {
+    ...sharedLocal,
+    id: 'proxy:prov_1:a',
+    source: 'proxy',
+    client: 'Custom API',
+    sessionId: 'api:prov_1',
+    sessionTitle: 'API Proxy · Custom API',
+    providerId: 'prov_1',
+    modelId: 'gemini-4-neon',
+    modelShort: 'neon-4',
+    createdAt: new Date(nowMs + 8_000).toISOString(),
+    createdAtMs: nowMs + 8_000,
+  };
+
+  const deduped = deduplicateLocalProxyOverlap([sharedLocal, pureLocal], [matchingProxy]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].id, 'local:s1:2');
+
+  const baseParams = {
+    localSteps: [sharedLocal, pureLocal],
+    proxySteps: [matchingProxy],
+    providers: [],
+    proxy: { enabled: true, running: true, host: '127.0.0.1', port: 4319, startedAt: null, totalRequests: 1 },
+    settings: {
+      locale: 'vi',
+      currency: 'USD',
+      fxRates: { USD: 1, VND: 25450, EUR: 0.92, JPY: 155, CNY: 7.25, GBP: 0.79 },
+      planPreset: 'ai_pro',
+      customBudgets: { gemini5hBudgetUsd: 15, geminiWeeklyBudgetUsd: 90, thirdParty5hBudgetUsd: 10, thirdPartyWeeklyBudgetUsd: 55 },
+      calibrations: {},
+      alertWarnPct: 75,
+      alertCriticalPct: 90,
+      autoSyncIntervalSec: 300,
+      proxyEnabled: true,
+      proxyPort: 4319,
+      scanTranscriptDirs: [],
+    },
+    scanMeta: { scannedDirs: [], transcriptFiles: 1, scanDurationMs: 1 },
+    range: '7d',
+    nowMs,
+  };
+
+  const allDash = buildDashboardPayload({ ...baseParams, sourceFilter: 'all' });
+  const localDash = buildDashboardPayload({ ...baseParams, sourceFilter: 'local' });
+  const proxyDash = buildDashboardPayload({ ...baseParams, sourceFilter: 'proxy' });
+
+  // Local + Proxy must equal All with zero double-counting
+  assert.equal(localDash.kpis.totalSteps, 1);
+  assert.equal(proxyDash.kpis.totalSteps, 1);
+  assert.equal(allDash.kpis.totalSteps, 2);
+  assert.equal(allDash.kpis.totalTokens, localDash.kpis.totalTokens + proxyDash.kpis.totalTokens);
+  // Gemini Pool must only count the pure local step, not the proxy-routed step
+  const gem5h = allDash.quotaPools.find((p) => p.id === 'gemini_5h');
+  assert.equal(gem5h.stepCount, 1);
 });

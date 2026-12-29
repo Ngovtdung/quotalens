@@ -310,6 +310,9 @@ export async function createOrcaWorkerRuntime(
   const lastNotifiedAt = new Map<string, number>();
   let autoSyncTimer: ReturnType<typeof setInterval> | null = null;
   let proxyPollTimer: ReturnType<typeof setInterval> | null = null;
+  let activeRange: RangeId = '7d';
+  let activeSourceFilter: SourceFilter = 'all';
+  let lastPostedSig = '';
   let disposed = false;
 
   const safeHostCall = async <T = unknown>(
@@ -420,8 +423,25 @@ export async function createOrcaWorkerRuntime(
     return sb;
   };
 
-  const postUpdated = (payload: DashboardPayload) => {
+  const snapshotSig = (p: DashboardPayload): string =>
+    [
+      p.range,
+      p.sourceFilter,
+      p.kpis.totalSteps,
+      p.kpis.totalTokens,
+      p.kpis.costUsd,
+      p.proxy.running ? p.proxy.port : 0,
+      p.providers.map((x) => `${x.id}:${x.sync.status}:${x.sync.lastSyncedAt || ''}:${x.proxyStats.requestsToday}`).join(','),
+      p.alerts.length,
+      p.latestSession?.lastAt || '',
+      p.antigravityGateway?.enabled ? p.antigravityGateway.url || '1' : '0',
+    ].join('|');
+
+  const postUpdated = (payload: DashboardPayload, force = false) => {
     if (disposed) return;
+    const sig = snapshotSig(payload);
+    if (!force && sig === lastPostedSig) return;
+    lastPostedSig = sig;
     try {
       orca.panels.post('quotalens.updated', { dashboard: payload });
     } catch {
@@ -438,7 +458,7 @@ export async function createOrcaWorkerRuntime(
     if (running) {
       proxyPollTimer = setInterval(() => {
         if (disposed) return;
-        void buildSnapshot()
+        void buildSnapshot({ range: activeRange, sourceFilter: activeSourceFilter })
           .then(async (snap) => {
             await updateStatusBar(snap);
             postUpdated(snap);
@@ -460,7 +480,7 @@ export async function createOrcaWorkerRuntime(
         if (disposed) return;
         if (vault.listRaw().some((p) => p.enabled)) {
           void syncAllEnabledProviders(vault, fetchFn)
-            .then(() => buildSnapshot())
+            .then(() => buildSnapshot({ range: activeRange, sourceFilter: activeSourceFilter }))
             .then(async (snap) => {
               await updateStatusBar(snap);
               postUpdated(snap);
@@ -473,9 +493,14 @@ export async function createOrcaWorkerRuntime(
   };
 
   const publishMutation = async (snapOpts?: { range?: RangeId; sourceFilter?: SourceFilter }) => {
-    const dashboard = await buildSnapshot(snapOpts);
+    if (snapOpts?.range) activeRange = snapOpts.range;
+    if (snapOpts?.sourceFilter) activeSourceFilter = snapOpts.sourceFilter;
+    const dashboard = await buildSnapshot({
+      range: activeRange,
+      sourceFilter: activeSourceFilter,
+    });
     await updateStatusBar(dashboard);
-    postUpdated(dashboard);
+    postUpdated(dashboard, true);
     return dashboard;
   };
 
@@ -504,10 +529,13 @@ export async function createOrcaWorkerRuntime(
   disposables.push(
     orca.panels.handle('ql_get_dashboard', async (input) => {
       const args = (input || {}) as { range?: RangeId; sourceFilter?: SourceFilter };
+      if (args.range) activeRange = args.range;
+      if (args.sourceFilter) activeSourceFilter = args.sourceFilter;
       const dashboard = await buildSnapshot({
-        range: args.range || '7d',
-        sourceFilter: args.sourceFilter || 'all',
+        range: activeRange,
+        sourceFilter: activeSourceFilter,
       });
+      lastPostedSig = snapshotSig(dashboard);
       await updateStatusBar(dashboard);
       return {
         providerPresets: PROVIDER_PRESETS,

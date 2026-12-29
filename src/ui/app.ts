@@ -2356,11 +2356,31 @@ async function boot(): Promise<void> {
         }
       },
       onDashboardPush(payload) {
-        if (payload.dashboard && !state.modal) {
-          state.dashboard = payload.dashboard as DashboardPayload;
-          document.documentElement.lang = state.dashboard.settings.locale;
-          render();
+        if (!payload.dashboard || state.modal || state.busy) return;
+        const incoming = payload.dashboard as DashboardPayload;
+        // Never let a mismatched background push overwrite the user's selected range or source filter
+        if (incoming.range !== state.range || incoming.sourceFilter !== state.sourceFilter) {
+          return;
         }
+        const cur = state.dashboard;
+        if (
+          cur &&
+          cur.kpis.totalSteps === incoming.kpis.totalSteps &&
+          cur.kpis.totalTokens === incoming.kpis.totalTokens &&
+          cur.kpis.costUsd === incoming.kpis.costUsd &&
+          cur.proxy.running === incoming.proxy.running &&
+          cur.proxy.port === incoming.proxy.port &&
+          cur.providers.length === incoming.providers.length &&
+          cur.alerts.length === incoming.alerts.length &&
+          cur.latestSession?.lastAt === incoming.latestSession?.lastAt &&
+          cur.antigravityGateway?.enabled === incoming.antigravityGateway?.enabled &&
+          cur.antigravityGateway?.url === incoming.antigravityGateway?.url
+        ) {
+          return;
+        }
+        state.dashboard = incoming;
+        document.documentElement.lang = state.dashboard.settings.locale;
+        render();
       },
     });
     state.canSendMessage = bridge.canSendMessage;

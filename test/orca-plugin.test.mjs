@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -167,8 +168,13 @@ test('Bundled Orca worker handles status bar, API sync, critical alert cooldown,
   assert.equal(typeof workerMod.deactivate, 'function', 'Worker must export deactivate');
 
   const dataDir = makeTempDir();
+  const probeSrv = createServer();
+  await new Promise((r) => probeSrv.listen(0, '127.0.0.1', r));
+  const freePort = probeSrv.address().port;
+  await new Promise((r) => probeSrv.close(r));
+
   const mock = createMockOrcaWorkerApi({
-    hostSettings: { currency: 'USD', autoSyncIntervalSec: 0, proxyPort: 0, alertWarnPct: 75, alertCriticalPct: 90 },
+    hostSettings: { currency: 'USD', autoSyncIntervalSec: 0, proxyPort: freePort, alertWarnPct: 75, alertCriticalPct: 90 },
     orcaSessions: [
       {
         sessionId: 'orca-sess-1',
@@ -280,6 +286,20 @@ test('Bundled Orca worker handles status bar, API sync, critical alert cooldown,
     const exp = await mock.panelHandlers.get('ql_export_report')({ format: 'markdown', range: '7d' });
     assert.equal(exp.filename, 'quotalens-7d.md');
     assert.ok(exp.text.includes('QuotaLens Usage & API Report'));
+
+    // 9. Panel range & sourceFilter persist across background sync pushes (never resets to 7d/all)
+    const filteredRes = await mock.panelHandlers.get('ql_get_dashboard')({
+      range: 'all',
+      sourceFilter: 'proxy',
+    });
+    assert.equal(filteredRes.dashboard.range, 'all');
+    assert.equal(filteredRes.dashboard.sourceFilter, 'proxy');
+    const postsBeforeSync = mock.posts.length;
+    await mock.commands.get('quotalens.syncAll')();
+    assert.ok(mock.posts.length > postsBeforeSync);
+    const lastPush = mock.posts[mock.posts.length - 1].payload.dashboard;
+    assert.equal(lastPush.range, 'all');
+    assert.equal(lastPush.sourceFilter, 'proxy');
   } finally {
     await rt.dispose();
     rmSync(dataDir, { recursive: true, force: true });

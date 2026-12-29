@@ -729,7 +729,7 @@ export function createQuotaLensRuntime(options: QuotaLensServerOptions): QuotaLe
 export { resolveModelPricing, computeStepCostUsd } from '../shared/pricing-catalog.js';
 export { requestDurationSec, computeWeightedMeanTps } from './metrics.js';
 export { parseTranscriptJsonlContent, LocalTranscriptScanner } from './transcript-scanner.js';
-export { computeQuotaPools, buildDashboardPayload } from './quota-engine.js';
+export { computeQuotaPools, buildDashboardPayload, deduplicateLocalProxyOverlap } from './quota-engine.js';
 export { ProviderVault, validateProviderBaseUrl, maskSecret } from './provider-vault.js';
 export { syncSingleProvider, syncAllEnabledProviders, parseRateLimitHeaders, extractDotPath } from './provider-sync.js';
 export {

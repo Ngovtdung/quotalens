@@ -1,4 +1,5 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
@@ -16,9 +17,10 @@ import {
 export const RETENTION_DAYS = 32;
 const DAY_MS = 86_400_000;
 const CHUNK_BYTES = 4 * 1024 * 1024;
-const MAX_LINE_BYTES = 256 * 1024 * 1024;
+const MAX_LINE_BYTES = 32 * 1024 * 1024;
 const REST_EVERY_BYTES = 32 * 1024 * 1024;
 const HEAD_BYTES = 256;
+const FUTURE_SLACK_MS = 5 * 60_000;
 
 type FileKind = 'claude' | 'codex' | 'antigravity' | 'gemini';
 
@@ -35,6 +37,7 @@ export interface ScanResult {
   bytes: number;
   ms: number;
   changed: boolean;
+  errors: number;
   perAgent: Record<string, { files: number; roots: string[] }>;
 }
 
@@ -72,6 +75,11 @@ interface Candidate {
   size: number;
   mtimeMs: number;
   bornMs: number;
+}
+
+interface TimeWindow {
+  from: number;
+  to: number;
 }
 
 interface FileRow {
@@ -133,6 +141,15 @@ function readHead(fd: number, size: number): string {
   return `${head.length}:${hash}`;
 }
 
+function parseState(raw: string): FileState | null {
+  try {
+    const state: unknown = JSON.parse(raw);
+    return state && typeof state === 'object' ? (state as FileState) : null;
+  } catch {
+    return null;
+  }
+}
+
 function forMatchingLines(buf: Buffer, end: number, needles: Buffer[], onLine: (line: string) => void): void {
   const view = buf.subarray(0, end);
   const next = needles.map((n) => view.indexOf(n));
@@ -157,6 +174,7 @@ export class UsageStore {
   private getFile: StatementSync;
   private saveLimit: StatementSync;
   private stopped = false;
+  private changes = 0;
 
   static async open(file: string): Promise<UsageStore> {
     const { DatabaseSync } = await import('node:sqlite');
@@ -196,9 +214,14 @@ export class UsageStore {
     return !this.stopped;
   }
 
+  get revision(): number {
+    return this.changes;
+  }
+
   close(): void {
+    if (this.stopped) return;
     this.stopped = true;
-    if (this.db.isOpen) this.db.close();
+    this.db.close();
   }
 
   private transaction(run: () => void): void {
@@ -223,7 +246,7 @@ export class UsageStore {
     const add = (path: string, kind: FileKind, agent: SystemAgent, root: string) => {
       let st;
       try {
-        st = statSync(path);
+        st = lstatSync(path);
       } catch {
         return;
       }
@@ -282,8 +305,9 @@ export class UsageStore {
     onProgress?: (done: number, total: number) => void
   ): Promise<ScanResult> {
     const started = performance.now();
-    const cutoff = nowMs - RETENTION_DAYS * DAY_MS;
-    const { found, perAgent } = this.listFiles(roots, cutoff);
+    const window: TimeWindow = { from: nowMs - RETENTION_DAYS * DAY_MS, to: nowMs + FUTURE_SLACK_MS };
+    const before = this.changes;
+    const { found, perAgent } = this.listFiles(roots, window.from);
     const work: Array<{ file: Candidate; prev: FileRow | undefined }> = [];
     for (const file of found) {
       const prev = this.getFile.get(file.path) as unknown as FileRow | undefined;
@@ -293,42 +317,47 @@ export class UsageStore {
     const total = work.reduce((a, w) => a + Math.max(0, w.file.size - (w.prev?.offset ?? 0)), 0);
     let bytes = 0;
     let rested = 0;
+    let errors = 0;
     for (const { file, prev } of work) {
       if (this.stopped) break;
-      for (const read of this.readFile(file, prev, cutoff)) {
-        bytes += read;
-        rested += read;
-        onProgress?.(bytes, total);
-        if (rested >= REST_EVERY_BYTES) {
-          rested = 0;
-          await pause(10);
-        } else {
-          await new Promise<void>((resolve) => setImmediate(resolve));
+      try {
+        for (const read of this.readFile(file, prev, window)) {
+          bytes += read;
+          rested += read;
+          onProgress?.(bytes, total);
+          if (rested >= REST_EVERY_BYTES) {
+            rested = 0;
+            await pause(10);
+          } else {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          if (this.stopped) break;
         }
+      } catch {
         if (this.stopped) break;
+        errors++;
+        this.setMeta('lastReadError', nowMs);
       }
     }
     if (!this.stopped) {
       if (roots.opencodeDb && existsSync(roots.opencodeDb)) {
-        await this.scanOpenCode(roots.opencodeDb, cutoff, perAgent);
+        await this.scanOpenCode(roots.opencodeDb, window, perAgent);
       }
-      this.db.prepare('delete from turns where ts < ?').run(cutoff);
     }
-    return { files: found.length, bytes, ms: Math.round(performance.now() - started), changed: bytes > 0, perAgent };
+    if (!this.stopped) {
+      this.db.prepare('delete from turns where ts < ?').run(window.from);
+    }
+    return { files: found.length, bytes, ms: Math.round(performance.now() - started), changed: this.changes > before, errors, perAgent };
   }
 
-  private *readFile(file: Candidate, prev: FileRow | undefined, cutoff: number): Generator<number> {
-    let fd: number;
-    try {
-      fd = openSync(file.path, 'r');
-    } catch {
-      return;
-    }
+  private *readFile(file: Candidate, prev: FileRow | undefined, window: TimeWindow): Generator<number> {
+    const fd = openSync(file.path, 'r');
     try {
       const head = readHead(fd, Math.min(file.size, prev ? Number(prev.head.split(':')[0]) : HEAD_BYTES));
-      const resume = prev && file.size >= prev.offset && head === prev.head;
+      const saved = prev ? parseState(prev.state) : null;
+      const resume = prev && saved && file.size >= prev.offset && head === prev.head;
       let offset = resume ? prev.offset : 0;
-      const state: FileState = resume ? JSON.parse(prev.state) : {};
+      const state: FileState = resume ? saved : {};
       if (file.kind === 'antigravity') state.session = basename(dirname(dirname(dirname(file.path))));
       const savedHead = resume ? prev.head : readHead(fd, file.size);
       let buf = Buffer.allocUnsafe(CHUNK_BYTES);
@@ -338,19 +367,26 @@ export class UsageStore {
           if (buf.length >= MAX_LINE_BYTES) {
             offset += held;
             held = 0;
+            state.skipLine = true;
           } else {
             const bigger = Buffer.allocUnsafe(buf.length * 2);
             buf.copy(bigger, 0, 0, held);
             buf = bigger;
           }
         }
-        const got = readSync(fd, buf, held, buf.length - held, offset + held);
+        const got = readSync(fd, buf, held, Math.min(CHUNK_BYTES, buf.length - held), offset + held);
         const end = held + got;
-        const lineEnd = got > 0 ? buf.subarray(0, end).lastIndexOf(10) + 1 : 0;
+        let from = 0;
+        if (state.skipLine && got > 0) {
+          const stop = buf.subarray(0, end).indexOf(10);
+          from = stop < 0 ? end : stop + 1;
+          if (stop >= 0) delete state.skipLine;
+        }
+        const lineEnd = got > 0 ? Math.max(from, buf.subarray(0, end).lastIndexOf(10) + 1) : 0;
         const done = got === 0;
         this.transaction(() => {
-          if (lineEnd > 0) {
-            forMatchingLines(buf, lineEnd, NEEDLES[file.kind], (line) => this.take(line, file, state, cutoff));
+          if (lineEnd > from) {
+            forMatchingLines(buf.subarray(from), lineEnd - from, NEEDLES[file.kind], (line) => this.take(line, file, state, window));
           }
           this.saveFile.run(
             file.path,
@@ -372,7 +408,7 @@ export class UsageStore {
     }
   }
 
-  private take(line: string, file: Candidate, state: FileState, cutoff: number): void {
+  private take(line: string, file: Candidate, state: FileState, window: TimeWindow): void {
     let result: LineResult | null;
     if (file.kind === 'claude') result = parseClaudeLine(line);
     else if (file.kind === 'codex') result = parseCodexLine(line, state);
@@ -380,15 +416,18 @@ export class UsageStore {
     else result = parseAgyLine(line, state, file.agent);
     if (!result) return;
     for (const l of result.limits || []) {
-      if (l.readAt >= cutoff) this.saveLimit.run(l.windowMinutes, l.session, l.readAt, l.usedPct, l.resetsAt);
+      if (l.readAt < window.from || l.readAt > window.to) continue;
+      this.saveLimit.run(l.windowMinutes, l.session, l.readAt, l.usedPct, l.resetsAt);
+      this.changes++;
     }
     const turn = result.turn;
-    if (!turn || turn.ts < cutoff) return;
+    if (!turn || turn.ts < window.from || turn.ts > window.to) return;
     if (result.skipIfKnown?.some((key) => this.hasTurn.get(key))) return;
     this.saveTurn(turn, file.bornMs);
   }
 
   private saveTurn(t: Turn, bornMs: number): void {
+    this.changes++;
     this.upsertTurn.run(
       t.key, t.agent, t.ts, t.session, bornMs, t.model, t.tier,
       t.input, t.cacheRead, t.cacheWrite5m, t.cacheWrite1h, t.output
@@ -396,12 +435,13 @@ export class UsageStore {
     if (t.cwd) this.upsertSession.run(t.session, t.cwd, t.ts);
   }
 
-  private async scanOpenCode(file: string, cutoff: number, perAgent: ScanResult['perAgent']): Promise<void> {
+  private async scanOpenCode(file: string, window: TimeWindow, perAgent: ScanResult['perAgent']): Promise<void> {
     const { DatabaseSync } = await import('node:sqlite');
     const entry = (perAgent.opencode = { files: 1, roots: [file] });
     let source: DatabaseSync | null = null;
     try {
       source = new DatabaseSync(file, { readOnly: true });
+      source.exec('pragma query_only=1');
       const rows = source
         .prepare(`select id, session_id as session, time_created as ts,
             json_extract(data,'$.modelID') as model,
@@ -411,8 +451,10 @@ export class UsageStore {
             coalesce(json_extract(data,'$.tokens.cache.write'),0) as cacheWrite,
             coalesce(json_extract(data,'$.tokens.output'),0) + coalesce(json_extract(data,'$.tokens.reasoning'),0) as output
           from message
-          where time_created >= ? and json_extract(data,'$.role') = 'assistant' and json_extract(data,'$.tokens.input') is not null`)
-        .all(cutoff) as unknown as Array<Record<string, number | string | null>>;
+          where time_created between ? and ? and json_extract(data,'$.role') = 'assistant' and json_extract(data,'$.tokens.input') is not null`)
+        .all(window.from, window.to) as unknown as Array<Record<string, number | string | null>>;
+      const mark = createHash('sha1').update(JSON.stringify(rows)).digest('hex');
+      if (mark === this.getMeta('opencode')) return;
       this.transaction(() => {
         for (const r of rows) {
           this.saveTurn(
@@ -420,19 +462,20 @@ export class UsageStore {
               key: `opencode:${r.id}`,
               agent: 'opencode',
               ts: Number(r.ts),
-              session: String(r.session),
-              model: String(r.model || 'unknown'),
+              session: String(r.session).slice(0, 200),
+              model: String(r.model || 'unknown').slice(0, 200),
               tier: '',
               input: Number(r.input),
               cacheRead: Number(r.cacheRead),
               cacheWrite5m: Number(r.cacheWrite),
               cacheWrite1h: 0,
               output: Number(r.output),
-              cwd: String(r.cwd || ''),
+              cwd: String(r.cwd || '').slice(0, 1024),
             },
             0
           );
         }
+        this.setMeta('opencode', mark);
       });
     } catch {
       entry.files = 0;
@@ -442,6 +485,7 @@ export class UsageStore {
   }
 
   saveLaunches(data: LaunchData): void {
+    this.changes++;
     const launch = this.db.prepare('insert or replace into launches values (?,?,?)');
     const dir = this.db.prepare(`insert into sessions (session, launch_dir) values (?,?)
       on conflict(session) do update set launch_dir = excluded.launch_dir`);

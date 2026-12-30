@@ -248,6 +248,7 @@ export interface UserSettings {
   alertWarnPct: number;
   alertCriticalPct: number;
   autoSyncIntervalSec: number; // 0 = manual only
+  systemScanIntervalSec: number;
   proxyEnabled: boolean;
   proxyPort: number;
   scanTranscriptDirs: string[]; // optional extra dirs; empty = auto-detect documented Antigravity dirs

@@ -19,6 +19,7 @@ export function createDefaultSettings(): UserSettings {
     alertWarnPct: 75,
     alertCriticalPct: 90,
     autoSyncIntervalSec: 300,
+    systemScanIntervalSec: 300,
     proxyEnabled: false,
     proxyPort: 4319,
     scanTranscriptDirs: [],
@@ -100,6 +101,12 @@ export function sanitizeSettings(raw: Partial<UserSettings> | null | undefined):
       ? Math.round(interval)
       : def.autoSyncIntervalSec;
 
+  const scanEvery = Number(raw.systemScanIntervalSec);
+  const systemScanIntervalSec =
+    raw.systemScanIntervalSec !== null && (scanEvery === 0 || (scanEvery >= 60 && scanEvery <= 86400))
+      ? Math.round(scanEvery)
+      : def.systemScanIntervalSec;
+
   const port = Number(raw.proxyPort);
   const proxyPort = Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : def.proxyPort;
 
@@ -122,6 +129,7 @@ export function sanitizeSettings(raw: Partial<UserSettings> | null | undefined):
     alertWarnPct,
     alertCriticalPct,
     autoSyncIntervalSec,
+    systemScanIntervalSec,
     proxyEnabled: Boolean(raw.proxyEnabled),
     proxyPort,
     scanTranscriptDirs,

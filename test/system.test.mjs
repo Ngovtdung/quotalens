@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -491,11 +492,15 @@ async function load(entry, name) {
   return import(pathToFileURL(outfile).href);
 }
 
-function mockOrca() {
+function mockOrca(settings = {}) {
+  const calls = [];
+  const logs = [];
   const handlers = new Map();
   const bars = [];
   const posts = [];
   return {
+    calls,
+    logs,
     handlers,
     bars,
     posts,
@@ -504,6 +509,8 @@ function mockOrca() {
       host: {
         has: () => true,
         call: async (method, params) => {
+          calls.push(method);
+          if (method === 'settings.get') return { settings };
           if (method === 'statusBar.update') bars.push(params);
           if (method === 'agent.listSessions') return { sessions: [{ id: 'orca-ses-1', title: 'BI-MAT-TIEU-DE', agent: 'copilot', tokenCount: 1234 }] };
           return {};
@@ -517,7 +524,7 @@ function mockOrca() {
         },
         post: (event) => posts.push(event),
       },
-      log() {},
+      log: (m) => logs.push(m),
     },
   };
 }
@@ -591,5 +598,307 @@ test('Màn hình: số thiếu hiện lý do chứ không hiện 0, chi phí quy
   assert.equal(today.includes('<img'), false);
   assert.equal(today.includes('Token theo ngày'), false);
   assert.match(view('7d', 'agent'), /Token theo ngày/);
+  await mon.dispose();
+});
+
+test('Một tệp đọc lỗi: các tệp khác vẫn được tính, cuối lượt ghi một dòng log', async () => {
+  const dir = tempDir();
+  const root = join(dir, 'home', '.claude', 'projects', 'p');
+  writeLines(join(root, 'hong.jsonl'), [claudeRow('m1')]);
+  writeLines(join(root, 'tot.jsonl'), [claudeRow('m2', { sessionId: 'ses-2' })]);
+  const logs = [];
+  const mon = await makeMonitor(dir, { log: (m) => logs.push(m) });
+  const { openSync } = fs;
+  fs.openSync = (path, ...rest) => {
+    if (String(path).endsWith('hong.jsonl')) throw Object.assign(new Error('bận'), { code: 'EBUSY' });
+    return openSync(path, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    await mon.refresh();
+  } finally {
+    fs.openSync = openSync;
+    syncBuiltinESMExports();
+  }
+  assert.equal(mon.snapshot('today', noInput).totals.turns, 1);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /1 tệp/);
+  await mon.refresh();
+  assert.equal(mon.snapshot('today', noInput).totals.turns, 2);
+  assert.equal(logs.length, 1);
+  await mon.dispose();
+});
+
+test('Trạng thái đọc dở bị hỏng: tệp được đọc lại, lượt quét không dừng', async () => {
+  const dir = tempDir();
+  const root = join(dir, 'projects');
+  const file = join(root, 'a.jsonl');
+  writeLines(file, [claudeRow('m1')]);
+  let store = await openStore(dir);
+  await store.scan(roots({ claude: [root] }), NOW);
+  store.close();
+  const db = new DatabaseSync(join(dir, 'index.db'));
+  db.exec("update files set state = '{hong'");
+  db.close();
+  appendFileSync(file, JSON.stringify(claudeRow('m2')) + '\n');
+  store = await openStore(dir);
+  await store.scan(roots({ claude: [root] }), NOW);
+  assert.equal(totals(store).turns, 2);
+  store.close();
+});
+
+test('Chỉ mục hỏng: worker vẫn khởi động, bảng cũ và thanh trạng thái vẫn chạy', async () => {
+  const W = await load('src/orca/worker.ts', 'worker3.mjs');
+  for (const kind of ['bảng sai cột', 'tệp rác']) {
+    const dir = tempDir();
+    mkdirSync(join(dir, 'data'), { recursive: true });
+    const index = join(dir, 'data', 'system-index.db');
+    if (kind === 'tệp rác') writeFileSync(index, 'khong phai co so du lieu '.repeat(200));
+    else {
+      const db = new DatabaseSync(index);
+      db.exec('create table launches (x)');
+      db.close();
+    }
+    const mock = mockOrca();
+    const rt = await W.createOrcaWorkerRuntime(mock.api, {
+      dataDir: join(dir, 'data'),
+      geminiDir: join(dir, 'g'),
+      nowFn: () => NOW,
+      system: { home: join(dir, 'home'), orcaDir: join(dir, 'orca') },
+    });
+    assert.ok((await mock.handlers.get('ql_get_dashboard')({})).dashboard, kind);
+    assert.equal(mock.bars.at(-1).text, 'API: +Attach', kind);
+    assert.ok(mock.logs.some((l) => /system/.test(l)), kind);
+    await rt.dispose();
+  }
+});
+
+test('Ngân sách API: không có số chi tiêu và proxy tắt thì báo không lấy được, không hiện 0%', async () => {
+  const dir = tempDir();
+  const mon = await makeMonitor(dir);
+  const key = (over = {}) => ({ id: 'pa', name: 'Khoá A', enabled: true, monthlyBudgetUsd: 10, sync: {}, proxyStats: { costMonthUsd: 0 }, ...over });
+  const read = (provider, proxyRunning) =>
+    mon.snapshot('today', { ...noInput, providers: [provider], proxyRunning }).accounts.find((a) => a.agent === 'api').limits[0];
+  const missing = read(key(), false);
+  assert.equal(missing.usedPct, null);
+  assert.equal(missing.status, 'unavailable');
+  assert.match(missing.reason, /chi tiêu/);
+  assert.equal(mon.tightest({ ...noInput, providers: [key()], proxyRunning: false }), null);
+  assert.deepEqual([read(key(), true).usedPct, read(key(), true).status], [0, 'estimated']);
+  assert.equal(read(key({ proxyStats: { costMonthUsd: 4 } }), false).usedPct, 40);
+  assert.deepEqual([read(key({ sync: { usageMonthlyUsd: 0 } }), false).usedPct, read(key({ sync: { usageMonthlyUsd: 0 } }), false).status], [0, 'measured']);
+  await mon.dispose();
+});
+
+const until = async (ok) => {
+  for (let i = 0; i < 400; i++) {
+    if (await ok()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.fail('chờ quá lâu');
+};
+const settle = () => new Promise((r) => setTimeout(r, 120));
+
+async function tickingWorker(t, name, settings, limits) {
+  const W = await load('src/orca/worker.ts', name);
+  const dir = tempDir();
+  writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'ses-1.jsonl'), [claudeRow('m1')]);
+  const mock = mockOrca(settings);
+  const clock = { now: NOW };
+  let scans = 0;
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const rt = await W.createOrcaWorkerRuntime(mock.api, {
+    dataDir: join(dir, 'data'),
+    geminiDir: join(dir, 'g'),
+    nowFn: () => clock.now,
+    system: { home: join(dir, 'home'), orcaDir: join(dir, 'orca'), sources: [{ id: 'thu', collect: async () => (scans++, { limits }) }] },
+  });
+  return { rt, mock, clock, scans: () => scans, lastScan: () => rt.system.snapshot('today', noInput).lastScan };
+}
+
+test('Nhịp nền: quét lần đầu sau một phút, chỉ gửi thanh trạng thái khi đổi, không dựng lại bảng cũ', async (t) => {
+  const w = await tickingWorker(t, 'worker4.mjs', {}, [limit({ usedPct: 83, resetsAt: NOW + 10 * 60_000 })]);
+  await settle();
+  t.mock.timers.tick(59_000);
+  await settle();
+  assert.equal(w.scans(), 0);
+  const rebuilt = () => w.mock.calls.filter((c) => c === 'agent.listSessions').length;
+  const before = rebuilt();
+  t.mock.timers.tick(1_000);
+  await until(() => w.mock.bars.at(-1).text === 'Codex 5h 83%');
+  assert.equal(w.scans(), 1);
+  const sent = w.mock.bars.length;
+  t.mock.timers.tick(60_000);
+  await settle();
+  assert.equal(w.mock.bars.length, sent);
+  w.clock.now = NOW + 11 * 60_000;
+  t.mock.timers.tick(60_000);
+  await until(() => w.mock.bars.at(-1).text === 'API: +Attach');
+  assert.equal(w.scans(), 1);
+  assert.equal(w.mock.bars.length, sent + 1);
+  assert.equal(rebuilt(), before);
+  t.mock.timers.tick(180_000);
+  await until(() => w.scans() === 2);
+  await w.rt.dispose();
+});
+
+test('Chu kỳ quét đặt 0 thì không quét và màn hình nói rõ là đã tắt', async (t) => {
+  const w = await tickingWorker(t, 'worker5.mjs', { systemScanIntervalSec: 0 }, []);
+  t.mock.timers.tick(1_800_000);
+  await settle();
+  assert.equal(w.scans(), 0);
+  assert.equal(w.lastScan(), null);
+  const { system } = await w.mock.handlers.get('ql_get_system')({});
+  assert.match(system.sources.find((s) => s.id === 'claude').usage.reason, /tắt/);
+  await w.mock.handlers.get('ql_save_settings')({ systemScanIntervalSec: 300 });
+  t.mock.timers.tick(60_000);
+  await until(() => w.scans() === 1);
+  await w.rt.dispose();
+});
+
+test('Chỉ báo thay đổi khi có lượt hoặc hạn mức mới', async () => {
+  const dir = tempDir();
+  const file = join(dir, 'home', '.claude', 'projects', 'p', 'ses-1.jsonl');
+  writeLines(file, [claudeRow('m1')]);
+  const mon = await makeMonitor(dir);
+  assert.equal(await mon.refresh(), true);
+  appendFileSync(file, JSON.stringify({ type: 'user', timestamp: iso(NOW) }) + '\n');
+  assert.equal(await mon.refresh(), false);
+  appendFileSync(file, JSON.stringify(claudeRow('m2')) + '\n');
+  assert.equal(await mon.refresh(), true);
+  assert.equal(mon.snapshot('today', noInput).totals.turns, 2);
+  await mon.dispose();
+});
+
+test('Không đi theo symlink tới tệp ngoài thư mục nhật ký', async (t) => {
+  const dir = tempDir();
+  const root = join(dir, 'projects');
+  mkdirSync(root, { recursive: true });
+  writeLines(join(dir, 'ngoai.jsonl'), [claudeRow('m1')]);
+  try {
+    symlinkSync(join(dir, 'ngoai.jsonl'), join(root, 'a.jsonl'), 'file');
+  } catch (err) {
+    if (err.code !== 'EPERM') throw err;
+    t.skip('Máy không cho tạo symlink');
+    return;
+  }
+  const store = await openStore(dir);
+  const res = await store.scan(roots({ claude: [root] }), NOW);
+  assert.equal(totals(store).turns, 0);
+  assert.equal(res.files, 0);
+  store.close();
+});
+
+test('Dòng quá 32 MB chỉ bị bỏ một lần, phần sau vẫn đọc đúng', async () => {
+  const dir = tempDir();
+  const root = join(dir, 'projects');
+  const file = join(root, 'a.jsonl');
+  mkdirSync(root, { recursive: true });
+  writeFileSync(file, `${JSON.stringify(claudeRow('m1'))}\n{"pad":"${'x'.repeat(33 * 1024 * 1024)}`);
+  const store = await openStore(dir);
+  await store.scan(roots({ claude: [root] }), NOW);
+  appendFileSync(file, 'x'.repeat(1000));
+  const more = await store.scan(roots({ claude: [root] }), NOW);
+  assert.ok(more.bytes <= 1000, `đọc lại ${more.bytes} byte`);
+  appendFileSync(file, `"}\n${JSON.stringify(claudeRow('m2'))}\n`);
+  await store.scan(roots({ claude: [root] }), NOW);
+  assert.equal(totals(store).turns, 2);
+  store.close();
+});
+
+test('Bản ghi quá hiện tại 5 phút bị bỏ, phần trăm được kẹp trong 0 tới 100', async () => {
+  const dir = tempDir();
+  const root = join(dir, 'sessions');
+  const limits = (pct) => ({ primary: { used_percent: pct, window_minutes: 300, resets_at: NOW / 1000 + 3600 }, secondary: { used_percent: -4, window_minutes: 10080 } });
+  writeLines(join(root, 'a.jsonl'), [
+    codexMeta('cx'),
+    codexCount(codexTotal(100, 0, 10), codexTotal(100, 0, 10), limits(250), NOW + 4 * 60_000),
+    codexCount(codexTotal(200, 0, 20), codexTotal(100, 0, 10), limits(7), NOW + 6 * 60_000),
+  ]);
+  const store = await openStore(dir);
+  await store.scan(roots({ codex: [root] }), NOW);
+  assert.equal(totals(store).turns, 1);
+  assert.deepEqual(store.codexLimits().map((l) => l.usedPct).sort((a, b) => a - b), [0, 100]);
+  store.close();
+});
+
+test('Chuỗi quá dài bị cắt, nhóm model và bot có trần số dòng, tên agent lạ không phá nhãn', async () => {
+  const dir = tempDir();
+  const rows = Array.from({ length: 45 }, (_, i) =>
+    claudeRow(`m${i}`, { model: `model-${i}`, sessionId: `ses-${i}`, cwd: `C:\\.orca\\bots\\bot-${i}` })
+  );
+  rows.push(claudeRow('dai', { model: 'm'.repeat(5000), sessionId: 's'.repeat(5000), cwd: `C:\\${'d'.repeat(5000)}`, usage: { output_tokens: 9e6 } }));
+  writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'a.jsonl'), rows);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const snap = mon.snapshot('today', { ...noInput, orcaSessions: [{ agent: 'constructor', totalTokens: 5 }] });
+  assert.equal(snap.totals.turns, 46);
+  assert.equal(snap.groups.model[0].key.length, 200);
+  assert.equal(snap.groups.session[0].key.length, 200);
+  assert.equal(snap.groups.workspace[0].label.length, 1024);
+  assert.deepEqual([snap.groups.model.length, snap.groups.bot.length], [40, 40]);
+  assert.deepEqual([snap.hidden.model, snap.hidden.bot, snap.hidden.agent], [6, 6, 0]);
+  assert.equal(snap.sources.find((s) => s.id === 'constructor').label, 'constructor');
+  await mon.dispose();
+});
+
+test('OpenCode: mở chỉ đọc kèm query_only, và chỉ báo đổi khi có lượt mới', async (t) => {
+  const dir = tempDir();
+  const share = join(dir, 'home', '.local', 'share', 'opencode');
+  mkdirSync(share, { recursive: true });
+  const db = new DatabaseSync(join(share, 'opencode.db'));
+  db.exec('create table message (id text primary key, session_id text, time_created integer, data text)');
+  const add = (id) =>
+    db.prepare('insert into message values (?,?,?,?)').run(id, 'oc-1', NOW - HOUR, JSON.stringify({ role: 'assistant', modelID: 'gpt-x', tokens: { input: 1, output: 2, cache: { read: 0, write: 0 } } }));
+  add('o1');
+  const seen = [];
+  const isOpenCode = (d) => String(d.location()).endsWith('opencode.db');
+  const { exec, prepare } = DatabaseSync.prototype;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (isOpenCode(this)) seen.push(sql);
+    return exec.call(this, sql);
+  });
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (isOpenCode(this)) seen.push('prepare');
+    return prepare.call(this, sql);
+  });
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  assert.match(seen[0], /query_only\s*=\s*1/);
+  assert.equal(await mon.refresh(), false);
+  add('o2');
+  assert.equal(await mon.refresh(), true);
+  assert.equal(mon.snapshot('today', noInput).totals.turns, 2);
+  db.close();
+  await mon.dispose();
+});
+
+test('Không đọc thư mục background-run-usage của Orca', async () => {
+  const dir = tempDir();
+  writeLines(join(dir, 'orca', 'background-run-usage', 'claude', 'a.jsonl'), [claudeRow('m1')]);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  assert.equal(mon.snapshot('today', noInput).totals.turns, 0);
+  await mon.dispose();
+});
+
+test('Màn hình ghi số lượt chưa có giá ở từng dòng và hạn mức Codex là của tài khoản chạy gần nhất', async () => {
+  const V = await load('src/ui/system-view.ts', 'view2.mjs');
+  const dir = tempDir();
+  writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'a.jsonl'), [claudeRow('m1'), claudeRow('m2', { model: 'model-la' })]);
+  writeLines(join(dir, 'home', '.codex', 'sessions', 'a.jsonl'), [
+    codexMeta('cx'),
+    codexCount(codexTotal(100, 0, 10), codexTotal(100, 0, 10), { primary: { used_percent: 40, window_minutes: 300, resets_at: NOW / 1000 + 3600 } }),
+  ]);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const snap = mon.snapshot('today', noInput);
+  assert.match(snap.tightest.label, /chạy gần nhất/);
+  assert.match(snap.accounts.find((a) => a.agent === 'codex').note, /chạy gần nhất/);
+  const html = V.renderSystemTab(
+    { snapshot: snap, error: '', range: 'today', dim: 'agent', warnPct: 75, criticalPct: 90 },
+    { esc: String, tokens: String, money: (n) => `$${n}` }
+  );
+  assert.match(html, /\$[\d.]+, thiếu 1 lượt chưa có giá/);
   await mon.dispose();
 });

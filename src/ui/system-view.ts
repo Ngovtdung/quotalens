@@ -133,7 +133,9 @@ function hero(s: SystemSnapshot, v: SystemViewState, f: SystemViewFormat): strin
 
 function costText(u: UsageTotals, f: SystemViewFormat): string {
   if (u.turns === 0) return '—';
-  return u.costUsd === null ? 'chưa có giá' : f.money(u.costUsd);
+  if (u.costUsd === null) return 'chưa có giá';
+  const missing = u.unpricedTurns > 0 ? `, thiếu ${u.unpricedTurns.toLocaleString('vi-VN')} lượt chưa có giá` : '';
+  return f.money(u.costUsd) + missing;
 }
 
 function totals(s: SystemSnapshot, f: SystemViewFormat): string {
@@ -149,7 +151,7 @@ function totals(s: SystemSnapshot, f: SystemViewFormat): string {
         ${tile('Vào', f.tokens(u.input), 'không kể cache')}
         ${tile('Ra', f.tokens(u.output), 'gồm suy luận')}
         ${tile('Cache', f.tokens(u.cacheRead), `đọc; ghi ${f.tokens(u.cacheWrite)}`)}
-        ${tile('Quy đổi', costText(u, f), 'ước tính')}
+        ${tile('Quy đổi', costText({ ...u, unpricedTurns: 0 }, f), 'ước tính')}
         ${tile('API gắn khoá', costText(s.apiTotals, f), `${s.apiTotals.turns.toLocaleString('vi-VN')} lượt qua proxy`)}
       </div>
       <div class="sys-note">Chi phí quy đổi tính theo giá API công bố${missing}. Gói thuê bao không bị trừ số tiền này.</div>
@@ -285,7 +287,7 @@ export function renderSystemTab(v: SystemViewState, f: SystemViewFormat): string
         <div class="panel-header"><span class="panel-title">Chia theo</span></div>
         ${segmented('system-dim', 'Chia theo', DIMS, v.dim)}
         ${groupRows(rows, f) || '<div class="sys-note">Không có lượt nào trong khoảng này.</div>'}
-        ${v.dim === 'session' && s.hiddenSessions > 0 ? `<div class="sys-note">Còn ${s.hiddenSessions.toLocaleString('vi-VN')} phiên nhỏ hơn không hiện.</div>` : ''}
+        ${s.hidden[v.dim] > 0 ? `<div class="sys-note">Còn ${s.hidden[v.dim].toLocaleString('vi-VN')} dòng nhỏ hơn không hiện.</div>` : ''}
       </section>
       ${sources(s, f)}
     </div>`;

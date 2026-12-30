@@ -105,6 +105,7 @@ const PROXY_POLL_INTERVAL_MS = 15_000;
 const MIRRORED_SETTING_KEYS = [
   'currency',
   'autoSyncIntervalSec',
+  'systemScanIntervalSec',
   'proxyPort',
   'alertWarnPct',
   'alertCriticalPct',
@@ -439,18 +440,40 @@ export async function createOrcaWorkerRuntime(
   let system: SystemMonitor | null = null;
   if (opts.system) {
     try {
-      system = await SystemMonitor.create({ ...opts.system, dataDir, now: nowFn, log: (m) => orca.log(`[quota-lens] ${m}`) });
-    } catch {
-      orca.log('[quota-lens] system monitor unavailable');
+      system = await SystemMonitor.create({
+        ...opts.system,
+        dataDir,
+        now: nowFn,
+        scanIntervalSec: () => settingsStore.get().systemScanIntervalSec,
+        log: (m) => orca.log(`[quota-lens] ${m}`),
+      });
+    } catch (err) {
+      orca.log(`[quota-lens] system monitor unavailable: ${err instanceof Error ? err.message : 'lỗi'}`);
     }
   }
   const systemInput = (payload?: DashboardPayload): SnapshotInput => {
     const { proxyEnabled, proxyPort } = settingsStore.get();
+    const status = proxy.getStatus(proxyEnabled, proxyPort);
     return {
-      providers: payload?.providers ?? vault.toPublicConfigs(proxy.getStatus(proxyEnabled, proxyPort).port, nowFn()),
+      providers: payload?.providers ?? vault.toPublicConfigs(status.port, nowFn()),
       proxySteps: vault.getProxySteps(),
+      proxyRunning: status.running,
     };
   };
+  let tightestFailed = false;
+  const readTightest = (payload?: DashboardPayload): SystemSnapshot['tightest'] => {
+    try {
+      const best = system?.tightest(systemInput(payload)) ?? null;
+      tightestFailed = false;
+      return best;
+    } catch {
+      if (!tightestFailed) orca.log('[quota-lens] system index unreadable');
+      tightestFailed = true;
+      return null;
+    }
+  };
+  let plainBar: StatusBarPayload | null = null;
+  let sentBar = '';
 
   const maybeNotifyCriticalAlerts = async (payload: DashboardPayload) => {
     if (!orca.host.has('notifications.show')) return;
@@ -469,7 +492,9 @@ export async function createOrcaWorkerRuntime(
 
   const updateStatusBar = async (given?: DashboardPayload): Promise<StatusBarPayload> => {
     const payload = given ?? (await buildSnapshot());
-    const sb = withTightestLimit(computeStatusBarState(payload), system?.tightest(systemInput(payload)) ?? null, payload.settings);
+    plainBar = computeStatusBarState(payload);
+    const sb = withTightestLimit(plainBar, readTightest(payload), payload.settings);
+    sentBar = JSON.stringify(sb);
     await safeHostCall('statusBar.update', sb as unknown as Record<string, unknown>);
     await maybeNotifyCriticalAlerts(payload);
     return sb;
@@ -934,9 +959,15 @@ export async function createOrcaWorkerRuntime(
 
   // Initial status bar paint
   await updateStatusBar();
-  system?.start(() => {
-    if (disposed) return;
-    void updateStatusBar().catch(() => {});
+  system?.start((changed) => {
+    if (disposed || !plainBar) return;
+    const sb = withTightestLimit(plainBar, readTightest(), settingsStore.get());
+    const barChanged = JSON.stringify(sb) !== sentBar;
+    if (barChanged) {
+      sentBar = JSON.stringify(sb);
+      void safeHostCall('statusBar.update', sb as unknown as Record<string, unknown>);
+    }
+    if (!changed && !barChanged) return;
     try {
       orca.panels.post('quotalens.system', { changed: true });
     } catch {

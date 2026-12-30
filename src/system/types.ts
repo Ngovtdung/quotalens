@@ -81,7 +81,7 @@ export interface SystemSnapshot {
   totals: UsageTotals;
   apiTotals: UsageTotals;
   groups: Record<GroupDim, GroupRow[]>;
-  hiddenSessions: number;
+  hidden: Record<GroupDim, number>;
   days: Array<{ day: string; agent: SystemAgent; tokens: number; costUsd: number }>;
   accounts: AccountCard[];
   tightest: (Limit & { label: string }) | null;

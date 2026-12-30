@@ -30,6 +30,7 @@ export interface FileState {
   total?: string;
   ancestors?: string[];
   row?: number;
+  skipLine?: boolean;
 }
 
 export interface LineResult {
@@ -51,6 +52,9 @@ export function text(v: unknown): string {
   return typeof v === 'string' ? v : '';
 }
 
+const label = (v: unknown) => text(v).slice(0, 200);
+const folder = (v: unknown) => text(v).slice(0, 1024);
+
 export function asObject(v: unknown): Json | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null;
 }
@@ -69,9 +73,9 @@ export function parseClaudeLine(line: string): LineResult | null {
   const message = asObject(row.message);
   const usage = asObject(message?.usage);
   const ts = Date.parse(text(row.timestamp));
-  const model = text(message?.model);
+  const model = label(message?.model);
   if (!message || !usage || !Number.isFinite(ts) || !model || model === '<synthetic>') return null;
-  const id = text(message.id) || text(row.requestId) || text(row.uuid);
+  const id = label(message.id) || label(row.requestId) || label(row.uuid);
   if (!id) return null;
   const split = asObject(usage.cache_creation);
   const written = count(usage.cache_creation_input_tokens);
@@ -85,7 +89,7 @@ export function parseClaudeLine(line: string): LineResult | null {
       key: `claude:${id}`,
       agent: 'claude',
       ts,
-      session: text(row.sessionId) || 'unknown',
+      session: label(row.sessionId) || 'unknown',
       model,
       tier: usage.speed === 'fast' ? 'fast' : prompt > LONG_PROMPT_TOKENS ? 'long' : '',
       input,
@@ -93,7 +97,7 @@ export function parseClaudeLine(line: string): LineResult | null {
       cacheWrite5m,
       cacheWrite1h,
       output: count(usage.output_tokens),
-      cwd: text(row.cwd),
+      cwd: folder(row.cwd),
     },
   };
 }
@@ -109,7 +113,7 @@ function codexLimits(raw: unknown, session: string, readAt: number): CodexLimit[
       session,
       readAt,
       windowMinutes: count(w.window_minutes),
-      usedPct: w.used_percent,
+      usedPct: Math.min(100, Math.max(0, w.used_percent)),
       resetsAt: count(w.resets_at) ? count(w.resets_at) * 1000 : null,
     });
   }
@@ -121,11 +125,11 @@ export function parseCodexLine(line: string, state: FileState): LineResult | nul
   const payload = asObject(row?.payload);
   if (!row || !payload) return null;
   if (row.type === 'session_meta') {
-    const id = text(payload.id);
+    const id = label(payload.id);
     if (!state.session) {
       state.session = id;
-      state.cwd = text(payload.cwd);
-      const parent = text(payload.forked_from_id);
+      state.cwd = folder(payload.cwd);
+      const parent = label(payload.forked_from_id);
       state.ancestors = parent ? [parent] : [];
     } else if (id && id !== state.session && !state.ancestors?.includes(id)) {
       state.ancestors = [...(state.ancestors || []), id];
@@ -133,7 +137,7 @@ export function parseCodexLine(line: string, state: FileState): LineResult | nul
     return null;
   }
   if (row.type === 'turn_context') {
-    state.model = text(payload.model) || state.model;
+    state.model = label(payload.model) || state.model;
     return null;
   }
   if (row.type !== 'event_msg' || payload.type !== 'token_count') return null;
@@ -179,14 +183,14 @@ export function parseAgyLine(line: string, state: FileState, agent: SystemAgent)
   const input = count(row.input_tokens);
   const cacheRead = count(row.cache_read_tokens);
   const output = count(row.output_tokens);
-  const model = text(row.model) || text(row.response_model) || text(row.generator_model);
+  const model = label(row.model) || label(row.response_model) || label(row.generator_model);
   if (model) state.model = model;
   const at = text(row.created_at) || text(row.createdAt);
   const ts = Date.parse(at);
   if (!Number.isFinite(ts) || input + cacheRead + output === 0) return null;
   return {
     turn: {
-      key: `agy:${state.session}:${String(row.step_index ?? '')}:${ts}`,
+      key: `agy:${state.session}:${String(row.step_index ?? '').slice(0, 200)}:${ts}`,
       agent,
       ts,
       session: state.session,
@@ -205,18 +209,18 @@ export function parseAgyLine(line: string, state: FileState, agent: SystemAgent)
 export function parseGeminiLine(line: string, state: FileState): LineResult | null {
   const row = parseJson(line);
   if (!row) return null;
-  if (text(row.sessionId)) state.session = text(row.sessionId);
+  if (label(row.sessionId)) state.session = label(row.sessionId);
   const tokens = asObject(row.tokens);
   const ts = Date.parse(text(row.timestamp));
   if (row.type !== 'gemini' || !tokens || !Number.isFinite(ts) || !text(row.id)) return null;
   const cacheRead = count(tokens.cached);
   return {
     turn: {
-      key: `gemini:${text(row.id)}`,
+      key: `gemini:${label(row.id)}`,
       agent: 'gemini',
       ts,
       session: state.session || 'unknown',
-      model: text(row.model) || 'unknown',
+      model: label(row.model) || 'unknown',
       tier: '',
       input: Math.max(0, count(tokens.input) - cacheRead) + count(tokens.tool),
       cacheRead,

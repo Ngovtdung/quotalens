@@ -1524,6 +1524,19 @@ function renderSettingsTab(d: DashboardPayload): string {
               <option value="1800" ${s.autoSyncIntervalSec === 1800 ? 'selected' : ''}>${esc(tr.sync30m)}</option>
             </select>
           </div>
+          ${
+            bridge.host === 'orca'
+              ? `<div class="field is-full">
+            <label for="ql-system-scan">${esc(tr.settingsSystemScan)}</label>
+            <select class="ql-select" id="ql-system-scan" name="systemScanIntervalSec">
+              ${[...new Set([0, 60, 300, 900, 1800, s.systemScanIntervalSec])]
+                .sort((x, y) => x - y)
+                .map((sec) => `<option value="${sec}" ${s.systemScanIntervalSec === sec ? 'selected' : ''}>${sec === 0 ? esc(tr.scanOff) : `${sec / 60} ${esc(tr.scanMinutes)}`}</option>`)
+                .join('')}
+            </select>
+          </div>`
+              : ''
+          }
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px">
           <span class="field-help">${esc(tr.settingsScanInfo)}: ${d.scanMeta.transcriptFiles} transcripts (${d.scanMeta.scanDurationMs}ms)</span>
@@ -1917,6 +1930,7 @@ function bindDynamicInputs(): void {
         alertWarnPct: Number(fd.get('alertWarnPct')),
         alertCriticalPct: Number(fd.get('alertCriticalPct')),
         autoSyncIntervalSec: Number(fd.get('autoSyncIntervalSec')),
+        ...(fd.has('systemScanIntervalSec') ? { systemScanIntervalSec: Number(fd.get('systemScanIntervalSec')) } : {}),
         fxRates,
         range: state.range,
         sourceFilter: state.sourceFilter,

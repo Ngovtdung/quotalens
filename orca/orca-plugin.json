@@ -70,6 +70,15 @@
         "maximum": 86400
       },
       {
+        "key": "systemScanIntervalSec",
+        "title": "System Log Scan Interval (seconds)",
+        "description": "How often QuotaLens reads new local agent log lines, rounded up to whole minutes (0 = off). The first scan starts one minute after launch.",
+        "type": "integer",
+        "default": 300,
+        "minimum": 0,
+        "maximum": 86400
+      },
+      {
         "key": "proxyPort",
         "title": "Loopback Metering Proxy Port",
         "description": "Local 127.0.0.1 port used when the opt-in metering proxy is enabled.",

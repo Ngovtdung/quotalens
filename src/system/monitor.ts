@@ -23,7 +23,8 @@ export { mergeLimits, tightestLimit } from './limits.js';
 export { UsageStore } from './store.js';
 
 const DAY_MS = 86_400_000;
-const POLL_MS = 60_000;
+const TICK_SEC = 60;
+const DEFAULT_SCAN_SEC = 300;
 const MAX_ROWS = 40;
 const PENDING = 'Chưa lấy được, chờ duyệt nguồn';
 const NO_LIMIT = 'Nhật ký trên máy không ghi hạn mức';
@@ -42,7 +43,8 @@ const AGENT_LABELS: Record<string, string> = {
   cline: 'Cline',
   continue: 'Continue',
 };
-const agentLabel = (agent: string) => AGENT_LABELS[agent] || agent;
+const agentLabel = (agent: string) => (Object.hasOwn(AGENT_LABELS, agent) ? AGENT_LABELS[agent] : agent);
+const LATEST_CODEX = 'Tài khoản Codex chạy gần nhất';
 
 export interface MonitorOptions {
   dataDir: string;
@@ -50,6 +52,7 @@ export interface MonitorOptions {
   orcaDir?: string;
   extraAntigravityDirs?: string[];
   sources?: ExtraSource[];
+  scanIntervalSec?: () => number;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -57,6 +60,7 @@ export interface MonitorOptions {
 export interface SnapshotInput {
   providers: Array<Partial<ProviderPublicConfig> & { id: string; name: string }>;
   proxySteps: UsageStepRecord[];
+  proxyRunning?: boolean;
   orcaSessions?: Array<{ agent: string; totalTokens?: number }>;
 }
 
@@ -169,7 +173,7 @@ export class SystemMonitor {
   private extraLimits = new Map<string, Limit[]>();
   private running: Promise<boolean> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private revision = 0;
+  private idleSec = Infinity;
   private cached = new Map<SystemRange, { rev: number; from: number; rows: UsageRow[] }>();
   private readonly home: string;
   private readonly orcaDir: string;
@@ -186,10 +190,18 @@ export class SystemMonitor {
     this.now = options.now || Date.now;
   }
 
-  start(onChange: () => void): void {
-    const tick = () => void this.refresh().then((changed) => changed && onChange());
-    tick();
-    this.timer = setInterval(tick, POLL_MS);
+  private scanEverySec(): number {
+    return this.options.scanIntervalSec?.() ?? DEFAULT_SCAN_SEC;
+  }
+
+  start(onTick: (changed: boolean) => void): void {
+    this.timer = setInterval(() => {
+      this.idleSec += TICK_SEC;
+      const every = this.scanEverySec();
+      if (every <= 0 || this.idleSec < every) return onTick(false);
+      this.idleSec = 0;
+      void this.refresh().then(onTick);
+    }, TICK_SEC * 1000);
     this.timer.unref?.();
   }
 
@@ -210,7 +222,6 @@ export class SystemMonitor {
       claude: [
         join(this.home, '.claude', 'projects'),
         ...dirNames(profiles).map((id) => join(profiles, id, 'home', 'projects')),
-        join(this.orcaDir, 'background-run-usage', 'claude'),
       ],
       codex: codexHomes.flatMap((h) => [join(h, 'sessions'), join(h, 'archived_sessions')]),
       antigravity: [
@@ -257,7 +268,7 @@ export class SystemMonitor {
     });
     if (!this.store.isOpen) return false;
     this.scan = scan;
-    this.revision++;
+    if (scan.errors > 0) this.options.log?.(`system scan: ${scan.errors} tệp đọc lỗi, sẽ thử lại lượt sau`);
     const summary = { at: this.now(), ms: scan.ms, bytes: scan.bytes, files: scan.files };
     if (!this.store.getMeta('firstScan')) this.store.setMeta('firstScan', summary);
     this.store.setMeta('lastScan', summary);
@@ -271,9 +282,10 @@ export class SystemMonitor {
   private rows(range: SystemRange): UsageRow[] {
     const hit = this.cached.get(range);
     const from = this.rangeStart(range);
-    if (hit && hit.rev === this.revision && !this.scanState.active && from - hit.from < 10 * 60_000) return hit.rows;
+    const rev = this.store.revision;
+    if (hit && hit.rev === rev && from - hit.from < 10 * 60_000) return hit.rows;
     const rows = this.store.query(from, this.now() + 60_000);
-    this.cached.set(range, { rev: this.revision, from, rows });
+    this.cached.set(range, { rev, from, rows });
     return rows;
   }
 
@@ -302,17 +314,20 @@ export class SystemMonitor {
     for (const p of input.providers) {
       if (!p.enabled || !p.monthlyBudgetUsd) continue;
       const billed = p.sync?.usageMonthlyUsd;
-      const spend = billed ?? p.proxyStats?.costMonthUsd ?? 0;
+      const metered = p.proxyStats?.costMonthUsd ?? 0;
+      const known = typeof billed === 'number' || metered > 0 || input.proxyRunning;
+      const spend = billed ?? metered;
       result.push({
         agent: 'api',
         account: p.id,
         pool: 'Ngân sách tháng',
         windowMinutes: 43_200,
-        usedPct: +((spend / p.monthlyBudgetUsd) * 100).toFixed(1),
+        usedPct: known ? +((spend / p.monthlyBudgetUsd) * 100).toFixed(1) : null,
         resetsAt: new Date(today.getFullYear(), today.getMonth() + 1, 1).getTime(),
         readAt: this.now(),
-        status: typeof billed === 'number' ? 'measured' : 'estimated',
+        status: !known ? 'unavailable' : typeof billed === 'number' ? 'measured' : 'estimated',
         source: 'budget',
+        ...(known ? {} : { reason: 'Nhà cung cấp không trả số chi tiêu và proxy đang tắt' }),
       });
     }
     return mergeLimits(result, this.now());
@@ -320,7 +335,9 @@ export class SystemMonitor {
 
   tightest(input: SnapshotInput): SystemSnapshot['tightest'] {
     const best = tightestLimit(this.limits(input));
-    return best && { ...best, label: this.accountLabel(best.agent, best.account, input) };
+    if (!best) return null;
+    const label = best.agent === 'codex' && !best.account ? LATEST_CODEX : this.accountLabel(best.agent, best.account, input);
+    return { ...best, label };
   }
 
   snapshot(range: SystemRange, input: SnapshotInput): SystemSnapshot {
@@ -369,7 +386,8 @@ export class SystemMonitor {
       place({ agent: 'api', account: s.providerId || s.client, model: s.modelId, session: s.sessionId, dir: '', day: dayKey(s.createdAtMs), usage });
     }
 
-    const sorted = (dim: GroupDim) => [...groups[dim].values()].sort((a, b) => b.tokens - a.tokens);
+    const dims = Object.keys(groups) as GroupDim[];
+    const perDim = <T>(read: (dim: GroupDim) => T) => Object.fromEntries(dims.map((dim) => [dim, read(dim)])) as Record<GroupDim, T>;
     const limits = this.limits(input);
     return {
       generatedAt: this.now(),
@@ -379,15 +397,8 @@ export class SystemMonitor {
       lastScan: this.store.getMeta('lastScan'),
       totals,
       apiTotals,
-      groups: {
-        agent: sorted('agent'),
-        account: sorted('account'),
-        model: sorted('model'),
-        bot: sorted('bot'),
-        session: sorted('session').slice(0, MAX_ROWS),
-        workspace: sorted('workspace').slice(0, MAX_ROWS),
-      },
-      hiddenSessions: Math.max(0, groups.session.size - MAX_ROWS),
+      groups: perDim((dim) => [...groups[dim].values()].sort((a, b) => b.tokens - a.tokens).slice(0, MAX_ROWS)),
+      hidden: perDim((dim) => Math.max(0, groups[dim].size - MAX_ROWS)),
       days: [...days.values()].sort((a, b) => a.day.localeCompare(b.day)),
       accounts: this.accountCards(limits, groups.account, input),
       tightest: this.tightest(input),
@@ -406,7 +417,10 @@ export class SystemMonitor {
         key,
         agent,
         label: this.accountLabel(agent, account, input),
-        note: account || agent === 'api' ? '' : `Tách theo tài khoản: ${PENDING.toLowerCase()}`,
+        note: [
+          account || agent === 'api' ? '' : `Tách theo tài khoản: ${PENDING.toLowerCase()}`,
+          agent === 'codex' && !account && own.length > 0 ? `Hạn mức là của ${LATEST_CODEX.replace(/^T/, 't')}` : '',
+        ].filter(Boolean).join(' · '),
         limits: own,
         limitReason: own.length > 0 ? '' : agent === 'api' ? 'Chưa đặt ngân sách tháng; số dư xem ở thẻ API' : limitGap(agent),
         usage: usage.get(key) || null,
@@ -442,7 +456,9 @@ export class SystemMonitor {
       if (month.get(id)?.turns) return { status: 'measured', reason: 'Đọc từ nhật ký phiên' };
       if (READABLE.includes(id as SystemAgent)) {
         const files = this.scan?.perAgent[id]?.files || 0;
-        if (!this.scan) return { status: 'unavailable', reason: 'Đang quét lần đầu' };
+        if (!this.scan) {
+          return { status: 'unavailable', reason: this.scanEverySec() > 0 ? 'Chưa quét xong lần đầu' : 'Đã tắt quét nhật ký trong phần Cài đặt' };
+        }
         return {
           status: 'unavailable',
           reason: files > 0 ? `Có ${files} tệp nhật ký, 30 ngày qua không lượt nào ghi token` : 'Không thấy nhật ký trên máy',

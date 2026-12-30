@@ -25,8 +25,10 @@ import {
   type I18nDict,
 } from './i18n.js';
 import { icon, providerMonogram } from './icons.js';
+import type { GroupDim, SystemRange, SystemSnapshot } from '../system/types.js';
+import { renderSystemTab } from './system-view.js';
 
-type UiTabId = TabId | 'settings';
+type UiTabId = TabId | 'settings' | 'system';
 type RankTabId = 'models' | 'sessions' | 'orca';
 type RankSortId = 'tokens' | 'cost' | 'tps' | 'steps';
 
@@ -51,6 +53,7 @@ interface AppState {
   canSendMessage: boolean;
   canSaveFile: boolean;
   initialTabResolved: boolean;
+  system: { snapshot: SystemSnapshot | null; error: string; range: SystemRange; dim: GroupDim };
   modal:
     | null
     | { type: 'calibrate'; pool: QuotaPoolStatus }
@@ -78,13 +81,14 @@ const state: AppState = {
   canSendMessage: false,
   canSaveFile: false,
   initialTabResolved: false,
+  system: { snapshot: null, error: '', range: 'today', dim: 'agent' },
   modal: null,
 };
 
 const bridge = createHostBridge();
 state.canSaveFile = bridge.canSaveFile;
 if (bridge.host === 'orca') {
-  state.activeTab = 'apis';
+  state.activeTab = 'system';
 }
 
 function getLocale(): LocaleId {
@@ -229,9 +233,30 @@ async function callServer(
   }
 }
 
+let systemTimer = 0;
+let systemRequest = 0;
+
+async function refreshSystem(): Promise<void> {
+  if (bridge.host !== 'orca') return;
+  window.clearTimeout(systemTimer);
+  const request = ++systemRequest;
+  const res = await bridge.callTool('ql_get_system', { range: state.system.range });
+  if (request !== systemRequest) return;
+  const snapshot = res.structuredContent?.system as SystemSnapshot | undefined;
+  if (!res.isError && snapshot) {
+    state.system.snapshot = snapshot;
+    state.system.error = '';
+  } else {
+    state.system.error = res.content?.find((c) => c.type === 'text')?.text || 'không rõ lý do';
+  }
+  if (snapshot?.scanning.active) systemTimer = window.setTimeout(() => void refreshSystem(), 3000);
+  if (state.activeTab === 'system' && !state.modal && !state.busy) render();
+}
+
 async function refreshDashboard(): Promise<void> {
   state.busy = true;
   render();
+  void refreshSystem();
   await callServer('ql_get_dashboard', {
     range: state.range,
     sourceFilter: state.sourceFilter,
@@ -256,6 +281,7 @@ function renderTopDeck(d: DashboardPayload): string {
       : tr.noSessionTitle;
 
   const tabs: Array<{ id: UiTabId; label: string; iconName: Parameters<typeof icon>[0]; badge?: string; isAlert?: boolean }> = [
+    ...(bridge.host === 'orca' ? [{ id: 'system' as const, label: tr.tabSystem, iconName: 'layers' as const }] : []),
     {
       id: 'overview',
       label: tr.tabOverview,
@@ -1808,7 +1834,12 @@ function render(): void {
 
   const d = state.dashboard;
   let body = '';
-  if (state.activeTab === 'overview') body = renderOverviewTab(d);
+  if (state.activeTab === 'system') {
+    body = renderSystemTab(
+      { ...state.system, warnPct: d.settings.alertWarnPct, criticalPct: d.settings.alertCriticalPct },
+      { esc, tokens: fmtTokens, money: fmtMoney }
+    );
+  } else if (state.activeTab === 'overview') body = renderOverviewTab(d);
   else if (state.activeTab === 'apis') body = renderApisTab(d);
   else if (state.activeTab === 'analytics') body = renderAnalyticsTab(d);
   else if (state.activeTab === 'steps') body = renderStepsTab(d);
@@ -1984,6 +2015,16 @@ document.addEventListener('click', async (ev) => {
     }
     case 'refresh':
       await refreshDashboard();
+      break;
+    case 'system-range':
+      state.system.range = target.dataset.value as SystemRange;
+      state.system.snapshot = null;
+      render();
+      await refreshSystem();
+      break;
+    case 'system-dim':
+      state.system.dim = target.dataset.value as GroupDim;
+      render();
       break;
     case 'toggle-locale': {
       if (!state.dashboard) break;
@@ -2387,13 +2428,16 @@ async function boot(): Promise<void> {
         document.documentElement.lang = state.dashboard.settings.locale;
         render();
       },
+      onSystemChanged() {
+        void refreshSystem();
+      },
     });
     state.canSendMessage = bridge.canSendMessage;
     state.canSaveFile = bridge.canSaveFile;
     if (!state.dashboard) {
       await refreshDashboard();
       if (bridge.host === 'orca' && !state.initialTabResolved) {
-        state.activeTab = 'apis';
+        state.activeTab = 'system';
         state.initialTabResolved = true;
         render();
       }

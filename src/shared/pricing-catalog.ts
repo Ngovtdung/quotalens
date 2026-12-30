@@ -257,10 +257,16 @@ export const MODEL_PRICING_CATALOG: Record<string, ModelPricingEntry> = {
 
   // --- Anthropic Claude Series ---
   'claude-fable-5-2': { input: 8.0, cache: 0.2, output: 40.0, contextLimit: 200_000, short: 'fable-5.2', family: 'Claude' },
+  'claude-fable-5-1': { input: 10.0, cache: 0.25, output: 50.0, contextLimit: 200_000, short: 'fable-5.1', family: 'Claude' },
+  'claude-fable-5': { input: 10.0, cache: 1.0, output: 50.0, contextLimit: 200_000, short: 'fable-5', family: 'Claude' },
+  'claude-opus-5-6': { input: 4.0, cache: 0.2, output: 20.0, contextLimit: 200_000, short: 'opus-5.6', family: 'Claude' },
   'claude-opus-5-5': { input: 4.0, cache: 0.2, output: 20.0, contextLimit: 200_000, short: 'opus-5.5', family: 'Claude' },
   'claude-opus-5': { input: 5.0, cache: 0.5, output: 25.0, contextLimit: 200_000, short: 'opus-5', family: 'Claude' },
+  'claude-opus-4-8': { input: 5.0, cache: 0.5, output: 25.0, contextLimit: 200_000, short: 'opus-4.8', family: 'Claude' },
+  'claude-opus-4-7': { input: 5.0, cache: 0.5, output: 25.0, contextLimit: 200_000, short: 'opus-4.7', family: 'Claude' },
   'claude-opus-4-6': { input: 5.0, cache: 0.5, output: 25.0, contextLimit: 200_000, short: 'opus-4.6', family: 'Claude' },
   'claude-opus-4-5': { input: 5.0, cache: 0.5, output: 25.0, contextLimit: 200_000, short: 'opus-4.5', family: 'Claude' },
+  'claude-sonnet-5-6': { input: 2.0, cache: 0.1, output: 10.0, contextLimit: 200_000, short: 'sonnet-5.6', family: 'Claude' },
   'claude-sonnet-5-5': { input: 2.0, cache: 0.1, output: 10.0, contextLimit: 200_000, short: 'sonnet-5.5', family: 'Claude' },
   'claude-sonnet-5': { input: 2.0, cache: 0.2, output: 10.0, contextLimit: 200_000, short: 'sonnet-5', family: 'Claude' },
   'claude-sonnet-4-6': { input: 3.0, cache: 0.3, output: 15.0, contextLimit: 200_000, short: 'sonnet-4.6', family: 'Claude' },
@@ -273,6 +279,9 @@ export const MODEL_PRICING_CATALOG: Record<string, ModelPricingEntry> = {
 
   // --- OpenAI GPT / o-Series ---
   'gpt-6.3-astra': { input: 8.0, cache: 0.4, output: 40.0, contextLimit: 400_000, short: 'gpt-6.3-astra', family: 'GPT' },
+  'gpt-6.2-astra': { input: 8.0, cache: 0.4, output: 40.0, contextLimit: 400_000, short: 'gpt-6.2-astra', family: 'GPT' },
+  'gpt-6-luna': { input: 0.1, cache: 0.01, output: 0.5, contextLimit: 400_000, short: 'gpt-6-luna', family: 'GPT' },
+  'gpt-5.6-luna': { input: 0.2, cache: 0.02, output: 1.2, contextLimit: 400_000, short: 'gpt-5.6-luna', family: 'GPT' },
   'gpt-6.2-sol': { input: 2.0, cache: 0.1, output: 10.0, contextLimit: 400_000, short: 'gpt-6.2-sol', family: 'GPT' },
   'gpt-5.4': { input: 2.5, cache: 0.25, output: 15.0, contextLimit: 400_000, short: 'gpt-5.4', family: 'GPT' },
   'gpt-5.4-mini': { input: 0.75, cache: 0.075, output: 4.5, contextLimit: 400_000, short: 'gpt-5.4-mini', family: 'GPT' },

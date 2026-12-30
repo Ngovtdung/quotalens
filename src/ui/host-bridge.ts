@@ -16,6 +16,7 @@ export interface HostBridgeHandlers {
   onToolInput?: (args: { tab?: TabId; range?: RangeId; sourceFilter?: SourceFilter }) => void;
   onToolResult?: (result: HostToolResult) => void;
   onDashboardPush?: (payload: Record<string, unknown>) => void;
+  onSystemChanged?: () => void;
 }
 
 interface OrcaFrameDisposable {
@@ -110,6 +111,7 @@ export function createHostBridge(): QuotaLensHostBridge {
               handlers.onDashboardPush?.(payload as Record<string, unknown>);
             }
           });
+          orca.plugin.on('quotalens.system', () => handlers.onSystemChanged?.());
         }
       },
       async callTool(name: string, args: Record<string, unknown> = {}): Promise<HostToolResult> {
@@ -162,7 +164,7 @@ export function createHostBridge(): QuotaLensHostBridge {
   }
 
   // Default: Antigravity MCP Apps host (@modelcontextprotocol/ext-apps)
-  const app = new App({ name: 'QuotaLens', version: '1.0.0' }, {});
+  const app = new App({ name: 'QuotaLens', version: '1.1.0' }, {});
   let canSendMessage = false;
 
   const applyMcpHostContext = (ctx: ReturnType<App['getHostContext']>): void => {

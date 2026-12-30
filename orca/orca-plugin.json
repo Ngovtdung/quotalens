@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "quota-lens",
   "name": "QuotaLens — API & Quota Monitor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Monitor external AI API balances, rate limits, spend, and local quota burn rate inside Orca with an encrypted key vault and opt-in loopback metering proxy.",
   "license": "MIT",
   "icon": "assets/icon.png",

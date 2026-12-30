@@ -1973,3 +1973,269 @@ textarea {
     transition: none;
   }
 }
+
+:root {
+  --agent-claude: #257de0;
+  --agent-codex: #f47230;
+  --agent-antigravity: #00b894;
+  --agent-agy: #f2a600;
+  --agent-api: #ee7fac;
+  --agent-opencode: #008a17;
+  --agent-gemini: #6a4ce2;
+}
+
+[data-theme="dark"],
+.dark {
+  --agent-claude: #338ced;
+  --agent-codex: #e76624;
+  --agent-antigravity: #00a888;
+  --agent-agy: #d28e05;
+  --agent-api: #e24d8b;
+  --agent-opencode: #0aac23;
+  --agent-gemini: #9887ef;
+}
+
+.sys-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.sys-note {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.sys-clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.sys-hero-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 40px;
+  font-weight: 650;
+  line-height: 1;
+  color: var(--text-primary);
+}
+
+.sys-hero-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.sys-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 10px;
+}
+
+.sys-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sys-tile strong {
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.sys-account,
+.sys-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sys-account + .sys-account,
+.sys-group + .sys-group {
+  padding-top: 9px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.sys-account .quota-right {
+  white-space: normal;
+}
+
+.sys-reason {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.sys-reason .sys-note {
+  flex: 1;
+}
+
+.sys-source-kind {
+  flex: 0 0 56px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.sys-bar {
+  height: 5px;
+}
+
+.sys-bar i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  background: var(--accent-primary);
+}
+
+.sys-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.sys-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 2px;
+}
+
+.sys-days {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.sys-day {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  border-radius: 4px;
+  outline-offset: 1px;
+}
+
+.sys-day:hover {
+  background: var(--surface-muted);
+}
+
+.sys-stack {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+  height: 120px;
+  border-bottom: 1px solid var(--chart-grid);
+}
+
+.sys-stack i {
+  flex: none;
+  width: 100%;
+  max-width: 24px;
+  border-top: 2px solid var(--surface-card);
+}
+
+.sys-stack i:last-child {
+  border-top: 0;
+  border-radius: 4px 4px 0 0;
+}
+
+.sys-tick {
+  display: block;
+  height: 16px;
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.sys-tip {
+  position: absolute;
+  z-index: 5;
+  bottom: 100%;
+  left: 50%;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-card);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.sys-tip.is-left {
+  left: 0;
+  transform: none;
+}
+
+.sys-tip.is-right {
+  right: 0;
+  left: auto;
+  transform: none;
+}
+
+.sys-day:hover .sys-tip,
+.sys-day:focus-visible .sys-tip {
+  display: flex;
+}
+
+.sys-details summary {
+  font-size: 11.5px;
+  color: var(--active-accent);
+  cursor: pointer;
+}
+
+.sys-scroll {
+  overflow-x: auto;
+}
+
+.sys-table {
+  width: 100%;
+  margin-top: 6px;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-table th,
+.sys-table td {
+  padding: 3px 6px;
+  text-align: right;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.sys-table th:first-child,
+.sys-table td:first-child {
+  text-align: left;
+}
+
+@media (max-width: 620px) {
+  .top-pill-nav[style*="--pill-count:6"] .svg-icon {
+    display: none;
+  }
+}

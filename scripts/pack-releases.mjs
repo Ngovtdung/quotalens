@@ -128,7 +128,12 @@ rmSync(ORCA_ZIP, { force: true });
 
 function createZip(sourceDir, destZip) {
   const psCmd = `Compress-Archive -Path '${sourceDir.replace(/'/g, "''")}\\*' -DestinationPath '${destZip.replace(/'/g, "''")}' -Force`;
-  execFileSync('pwsh', ['-NoProfile', '-Command', psCmd], { stdio: 'inherit' });
+  try {
+    execFileSync('pwsh', ['-NoProfile', '-Command', psCmd], { stdio: 'inherit' });
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    execFileSync('powershell', ['-NoProfile', '-Command', psCmd], { stdio: 'inherit' });
+  }
 }
 
 createZip(AGY_DIR, AGY_ZIP);

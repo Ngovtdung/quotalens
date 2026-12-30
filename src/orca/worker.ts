@@ -35,6 +35,8 @@ import {
 } from '../server/report-export.js';
 import { SettingsStore } from '../server/settings-store.js';
 import { LocalTranscriptScanner } from '../server/transcript-scanner.js';
+import { SystemMonitor, type MonitorOptions, type SnapshotInput } from '../system/monitor.js';
+import type { SystemRange, SystemSnapshot } from '../system/types.js';
 
 export interface Disposable {
   dispose(): void;
@@ -76,6 +78,7 @@ export interface OrcaWorkerOptions {
   fetchFn?: FetchFn;
   extraTranscriptDirs?: string[];
   nowFn?: () => number;
+  system?: Omit<MonitorOptions, 'dataDir' | 'now' | 'log'>;
 }
 
 export interface StatusBarPayload {
@@ -93,6 +96,7 @@ export interface OrcaWorkerRuntime {
   proxy: MeteringProxyServer;
   buildSnapshot: (opts?: { range?: RangeId; sourceFilter?: SourceFilter }) => Promise<DashboardPayload>;
   updateStatusBar: (payload?: DashboardPayload) => Promise<StatusBarPayload>;
+  system: SystemMonitor | null;
   dispose: () => Promise<void>;
 }
 
@@ -241,6 +245,34 @@ export function computeStatusBarState(payload: DashboardPayload): StatusBarPaylo
   };
 }
 
+const TONE_RANK: StatusBarPayload['tone'][] = ['neutral', 'accent', 'success', 'warning', 'danger'];
+
+export function withTightestLimit(
+  base: StatusBarPayload,
+  tightest: SystemSnapshot['tightest'],
+  settings: Pick<UserSettings, 'alertWarnPct' | 'alertCriticalPct'>
+): StatusBarPayload {
+  if (!tightest || tightest.usedPct === null) return base;
+  const { usedPct, windowMinutes, resetsAt } = tightest;
+  const agent = tightest.agent === 'api' ? tightest.label : tightest.agent.replace(/^./, (c) => c.toUpperCase());
+  const span =
+    windowMinutes === 43_200 ? 'tháng' : windowMinutes % 1440 === 0 ? `${windowMinutes / 1440}d` : `${+(windowMinutes / 60).toFixed(1)}h`;
+  const reset = resetsAt
+    ? new Date(resetsAt).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' })
+    : '';
+  const tone: StatusBarPayload['tone'] =
+    usedPct >= settings.alertCriticalPct ? 'danger' : usedPct >= settings.alertWarnPct ? 'warning' : 'success';
+  return {
+    ...base,
+    text: truncate(`${truncate(agent, 40)} ${span} ${Math.round(usedPct)}%`, 64),
+    tone: TONE_RANK.indexOf(base.tone) > TONE_RANK.indexOf(tone) ? base.tone : tone,
+    tooltip: truncate(
+      `Hạn mức sát nhất: ${tightest.label}, đã dùng ${usedPct}%${reset ? `, đặt lại ${reset}` : ''} | ${base.text} | ${base.tooltip}`,
+      256
+    ),
+  };
+}
+
 function normalizeOrcaSessions(raw: unknown): OrcaAgentSessionSummary[] {
   const list = Array.isArray((raw as { sessions?: unknown[] })?.sessions)
     ? (raw as { sessions: Record<string, unknown>[] }).sessions
@@ -253,7 +285,7 @@ function normalizeOrcaSessions(raw: unknown): OrcaAgentSessionSummary[] {
     if (!item || typeof item !== 'object') continue;
     const sessionId = String(item.sessionId || item.id || '').trim();
     if (!sessionId) continue;
-    const title = String(item.title || `Session ${sessionId.slice(0, 8)}`).trim();
+    const title = `Phiên ${sessionId.slice(0, 8)}`;
     const agent = String(item.agent || item.agentKind || 'agent').trim();
     const workspace = typeof item.workspace === 'string'
       ? item.workspace
@@ -375,7 +407,11 @@ export async function createOrcaWorkerRuntime(
     const proxyStatus = proxy.getStatus(settings.proxyEnabled, settings.proxyPort);
     const providers = vault.toPublicConfigs(proxyStatus.port, nowFn());
     const payload = buildDashboardPayload({
-      localSteps: scan.steps,
+      localSteps: scan.steps.map((s) => ({
+        ...s,
+        sessionTitle: `Phiên ${s.sessionId.slice(0, 8)}`,
+        ...(s.errorMessage ? { errorMessage: 'Lượt bị lỗi' } : {}),
+      })),
       proxySteps: vault.getProxySteps(),
       providers,
       proxy: proxyStatus,
@@ -400,6 +436,22 @@ export async function createOrcaWorkerRuntime(
     return payload;
   };
 
+  let system: SystemMonitor | null = null;
+  if (opts.system) {
+    try {
+      system = await SystemMonitor.create({ ...opts.system, dataDir, now: nowFn, log: (m) => orca.log(`[quota-lens] ${m}`) });
+    } catch {
+      orca.log('[quota-lens] system monitor unavailable');
+    }
+  }
+  const systemInput = (payload?: DashboardPayload): SnapshotInput => {
+    const { proxyEnabled, proxyPort } = settingsStore.get();
+    return {
+      providers: payload?.providers ?? vault.toPublicConfigs(proxy.getStatus(proxyEnabled, proxyPort).port, nowFn()),
+      proxySteps: vault.getProxySteps(),
+    };
+  };
+
   const maybeNotifyCriticalAlerts = async (payload: DashboardPayload) => {
     if (!orca.host.has('notifications.show')) return;
     const nowMs = nowFn();
@@ -417,7 +469,7 @@ export async function createOrcaWorkerRuntime(
 
   const updateStatusBar = async (given?: DashboardPayload): Promise<StatusBarPayload> => {
     const payload = given ?? (await buildSnapshot());
-    const sb = computeStatusBarState(payload);
+    const sb = withTightestLimit(computeStatusBarState(payload), system?.tightest(systemInput(payload)) ?? null, payload.settings);
     await safeHostCall('statusBar.update', sb as unknown as Record<string, unknown>);
     await maybeNotifyCriticalAlerts(payload);
     return sb;
@@ -541,6 +593,16 @@ export async function createOrcaWorkerRuntime(
         providerPresets: PROVIDER_PRESETS,
         dashboard,
       };
+    })
+  );
+
+  disposables.push(
+    orca.panels.handle('ql_get_system', async (input) => {
+      if (!system) throw new Error('Không mở được kho số liệu toàn máy.');
+      const asked = (input as { range?: unknown } | undefined)?.range;
+      const range: SystemRange = asked === 'today' || asked === '30d' ? asked : '7d';
+      const orcaSessions = await readOrcaSessions();
+      return { system: system.snapshot(range, { ...systemInput(), orcaSessions }) };
     })
   );
 
@@ -872,6 +934,15 @@ export async function createOrcaWorkerRuntime(
 
   // Initial status bar paint
   await updateStatusBar();
+  system?.start(() => {
+    if (disposed) return;
+    void updateStatusBar().catch(() => {});
+    try {
+      orca.panels.post('quotalens.system', { changed: true });
+    } catch {
+      return;
+    }
+  });
 
   const dispose = async () => {
     disposed = true;
@@ -890,6 +961,7 @@ export async function createOrcaWorkerRuntime(
         // Ignore teardown disposal errors
       }
     }
+    await system?.dispose();
     await proxy.stop().catch(() => {});
   };
 
@@ -900,6 +972,7 @@ export async function createOrcaWorkerRuntime(
     proxy,
     buildSnapshot,
     updateStatusBar,
+    system,
     dispose,
   };
 }
@@ -909,7 +982,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await activeRuntime.dispose().catch(() => {});
     activeRuntime = null;
   }
-  activeRuntime = await createOrcaWorkerRuntime(orca);
+  activeRuntime = await createOrcaWorkerRuntime(orca, { system: {} });
 }
 
 export async function deactivate(): Promise<void> {

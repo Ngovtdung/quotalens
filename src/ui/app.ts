@@ -9,7 +9,6 @@ import type {
   QuotaPoolStatus,
   RangeId,
   SourceFilter,
-  TabId,
 } from '../shared/types.js';
 import {
   renderHeatmap90dHtml,
@@ -18,30 +17,33 @@ import {
 } from './charts.js';
 import { createHostBridge } from './host-bridge.js';
 import {
-  fmtEtaLocalized,
   fmtRelativeResetLocalized,
   t,
   translateSyncMessage,
   type I18nDict,
 } from './i18n.js';
 import { icon, providerMonogram } from './icons.js';
-import type { GroupDim, SystemRange, SystemSnapshot, UsageBoard } from '../system/types.js';
-import { renderSystemTab } from './system-view.js';
+import type { UsageBoard } from '../system/types.js';
+import { numberFormat, type NumberFormat } from './format.js';
+import {
+  freshness,
+  latestSession,
+  numbered,
+  readBook,
+  renamed,
+  renderMonitor,
+  type AccountBook,
+} from './monitor-view.js';
+import { morph } from './morph.js';
 import {
   agentFilter,
   rangeFilter,
-  rangeLabel,
-  renderLatestContext,
-  measuresLimit,
-  renderLimitGroups,
-  renderUsageCards,
   renderUsageStats,
   renderUsageTurns,
-  usageScanNote,
   type UsageFormat,
 } from './usage-view.js';
 
-type UiTabId = TabId | 'settings' | 'system';
+type UiTabId = 'overview' | 'analytics' | 'steps' | 'settings';
 type RankTabId = 'models' | 'sessions' | 'orca';
 type RankSortId = 'tokens' | 'cost' | 'tps' | 'steps';
 
@@ -66,7 +68,8 @@ interface AppState {
   canSendMessage: boolean;
   canSaveFile: boolean;
   initialTabResolved: boolean;
-  system: { snapshot: SystemSnapshot | null; error: string; range: SystemRange; dim: GroupDim };
+  book: AccountBook;
+  open: Set<string>;
   usage: { board: UsageBoard | null; error: string; agent: string };
   modal:
     | null
@@ -95,15 +98,18 @@ const state: AppState = {
   canSendMessage: false,
   canSaveFile: false,
   initialTabResolved: false,
-  system: { snapshot: null, error: '', range: 'today', dim: 'agent' },
+  book: readBook(null),
+  open: new Set<string>(),
   usage: { board: null, error: '', agent: '' },
   modal: null,
 };
 
 const bridge = createHostBridge();
 state.canSaveFile = bridge.canSaveFile;
-if (bridge.host === 'orca') {
-  state.activeTab = 'system';
+
+function tabOf(id: unknown): UiTabId {
+  if (id === 'apis' || id === 'settings') return 'settings';
+  return id === 'analytics' || id === 'steps' ? id : 'overview';
 }
 
 function getLocale(): LocaleId {
@@ -181,29 +187,13 @@ function buildProviderEnvSnippet(p: ProviderPublicConfig): string {
   return `OPENAI_BASE_URL=${p.proxyUrl}\nOPENAI_API_KEY=quotalens-managed`;
 }
 
-function fmtTokens(n: number): string {
-  if (!Number.isFinite(n)) return '0';
-  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(Math.round(n));
+function numbers(d: DashboardPayload | null = state.dashboard): NumberFormat {
+  const currency: CurrencyCode = d?.settings.currency || 'USD';
+  return numberFormat({ en: d?.settings.locale === 'en', currency, rate: d?.settings.fxRates?.[currency] || 1 });
 }
 
-function fmtMoney(
-  usd: number | null | undefined,
-  d: DashboardPayload | null = state.dashboard
-): string {
-  if (usd === null || usd === undefined || !Number.isFinite(usd)) return '—';
-  const cur: CurrencyCode = d?.settings.currency || 'USD';
-  const rate = d?.settings.fxRates?.[cur] || 1;
-  const val = usd * rate;
-  if (cur === 'VND') return `${Math.round(val).toLocaleString('vi-VN')} ₫`;
-  if (cur === 'JPY') return `¥${Math.round(val).toLocaleString('en-US')}`;
-  if (cur === 'EUR') return `€${val.toFixed(val < 1 ? 3 : 2)}`;
-  if (cur === 'GBP') return `£${val.toFixed(val < 1 ? 3 : 2)}`;
-  if (cur === 'CNY') return `¥${val.toFixed(val < 1 ? 3 : 2)}`;
-  return `$${val.toFixed(val > 0 && val < 0.01 ? 4 : val < 10 ? 3 : 2)}`;
-}
+const fmtTokens = (n: number): string => numbers().tokens(n);
+const fmtMoney = (usd: number | null | undefined, d: DashboardPayload | null = state.dashboard): string => numbers(d).money(usd);
 
 function fmtTimeShort(iso: string): string {
   const ms = Date.parse(iso);
@@ -249,49 +239,84 @@ async function callServer(
   }
 }
 
+const POLL_MS = 15_000;
+const DASHBOARD_EVERY = 4;
 let systemTimer = 0;
 let systemRequest = 0;
-let systemStale = false;
+let systemBusy = false;
+let polls = 0;
+let onScreen = true;
+let shownSince = Date.now();
 
-async function refreshSystem(): Promise<void> {
+const isShown = () => onScreen && document.visibilityState === 'visible';
+
+async function refreshSystem(fresh = false): Promise<void> {
   if (bridge.host !== 'orca') return;
   window.clearTimeout(systemTimer);
-  if (document.visibilityState === 'hidden') {
-    systemStale = true;
-    return;
-  }
-  systemStale = false;
+  if (!isShown()) return;
   const request = ++systemRequest;
-  const [res, use] = await Promise.all([
-    bridge.callTool('ql_get_system', { range: state.system.range }),
-    bridge.callTool('ql_get_usage', { range: state.range, agent: state.usage.agent }),
-  ]);
+  systemBusy = true;
+  const use = await bridge.callTool('ql_get_usage', { range: state.range, agent: state.usage.agent, ...(fresh ? { fresh: true } : {}) });
   if (request !== systemRequest) return;
+  systemBusy = false;
   const board = use.structuredContent?.usage as UsageBoard | undefined;
   if (!use.isError && board) {
     state.usage.board = board;
     state.usage.error = '';
+    const book = numbered(state.book, board.overview.limits);
+    if (book !== state.book) saveBook(book);
   } else {
     state.usage.error = use.content?.find((c) => c.type === 'text')?.text || 'không rõ lý do';
   }
-  const snapshot = res.structuredContent?.system as SystemSnapshot | undefined;
-  if (!res.isError && snapshot) {
-    state.system.snapshot = snapshot;
-    state.system.error = '';
-  } else {
-    state.system.error = res.content?.find((c) => c.type === 'text')?.text || 'không rõ lý do';
-  }
-  if (snapshot?.scanning.active || board?.scanning.active) systemTimer = window.setTimeout(() => void refreshSystem(), 3000);
-  const typing = document.activeElement?.id === 'ql-step-search';
-  if (!['apis', 'settings'].includes(state.activeTab) && !state.modal && !state.busy && !typing) render();
+  if (board?.scanning.active) systemTimer = window.setTimeout(() => void refreshSystem(), 3000);
+  if (!state.busy) render();
 }
 
-document.addEventListener('visibilitychange', () => {
-  if (systemStale && document.visibilityState === 'visible') void refreshSystem();
-});
+let bookReady = false;
 
-function usageFormat(): UsageFormat {
-  return { esc, tokens: fmtTokens, money: fmtMoney, en: getLocale() === 'en' };
+function saveBook(book: AccountBook): void {
+  state.book = book;
+  if (bookReady) void bridge.save('accounts', book).catch(() => showToast(getDict().toastActionFailed));
+}
+
+async function pollDashboard(): Promise<void> {
+  if (state.modal || state.busy) return;
+  const { range, sourceFilter } = state;
+  const res = await bridge.callTool('ql_get_dashboard', { range, sourceFilter });
+  const incoming = res.structuredContent?.dashboard as DashboardPayload | undefined;
+  if (res.isError || !incoming || state.busy || range !== state.range || sourceFilter !== state.sourceFilter) return;
+  state.dashboard = incoming;
+  render();
+}
+
+function wake(): void {
+  if (!isShown()) return;
+  shownSince = Date.now();
+  polls = 0;
+  void refreshSystem();
+}
+
+function startLive(): void {
+  document.addEventListener('visibilitychange', wake);
+  new IntersectionObserver((seen) => {
+    const now = seen[seen.length - 1].isIntersecting;
+    if (now === onScreen) return;
+    onScreen = now;
+    wake();
+  }).observe(document.documentElement);
+  window.setInterval(() => {
+    if (!isShown() || systemBusy) return;
+    void refreshSystem();
+    if (++polls % DASHBOARD_EVERY === 0 || !state.dashboard) void pollDashboard();
+  }, POLL_MS);
+  let beat = 0;
+  window.setInterval(() => {
+    if (isShown() && (state.activeTab === 'overview' || ++beat % 15 === 0)) render();
+  }, 1000);
+}
+
+function usageFormat(): UsageFormat & NumberFormat {
+  return { esc, ...numbers() };
 }
 
 function usageProblem(): string {
@@ -311,12 +336,12 @@ function waitingForUsage(): boolean {
 }
 
 const waitingNote = () =>
-  `<div class="view-stack"><section class="panel"><div class="sys-note" role="status">${getLocale() === 'en' ? 'Loading machine-wide figures…' : 'Đang lấy số liệu toàn máy…'}</div></section></div>`;
+  `<div class="view-stack"><section class="panel"><div class="sys-note" role="status">${getLocale() === 'en' ? 'Reading figures' : 'Đang đọc số liệu'}</div></section></div>`;
 
 async function refreshDashboard(): Promise<void> {
   state.busy = true;
   render();
-  void refreshSystem();
+  void refreshSystem(true);
   await callServer('ql_get_dashboard', {
     range: state.range,
     sourceFilter: state.sourceFilter,
@@ -331,109 +356,32 @@ async function refreshDashboard(): Promise<void> {
 function renderTopDeck(d: DashboardPayload): string {
   const locale = d.settings.locale;
   const tr = t(locale);
-  const apiCount = d.providers.length;
-  const alertCount = shownAlerts(d).length;
-
-  const latest = state.usage.board?.overview.latest;
-  const turnCount = bridge.host === 'orca' && !state.usage.error ? (waitingForUsage() ? 0 : state.usage.board?.totals.turns ?? 0) : d.kpis.totalSteps;
-  const sessionHeadline = latest
-    ? `${tr.latestPrefix}: ${latest.label} (${latest.session.slice(0, 8)})`
-    : waitingForUsage()
-    ? 'QuotaLens'
-    : d.latestSession
-    ? `${tr.latestPrefix} (${d.latestSession.title})`
-    : bridge.host === 'orca'
-      ? `QuotaLens · ${apiCount} ${tr.apiStatusLabel}`
-      : tr.noSessionTitle;
-
-  const tabs: Array<{ id: UiTabId; label: string; iconName: Parameters<typeof icon>[0]; badge?: string; isAlert?: boolean }> = [
-    ...(bridge.host === 'orca' ? [{ id: 'system' as const, label: tr.tabSystem, iconName: 'layers' as const }] : []),
-    {
-      id: 'overview',
-      label: tr.tabOverview,
-      iconName: 'activity',
-      badge: alertCount > 0 ? String(alertCount) : undefined,
-      isAlert: alertCount > 0,
-    },
-    {
-      id: 'apis',
-      label: tr.tabApis,
-      iconName: 'plug',
-      badge: apiCount > 0 ? String(apiCount) : undefined,
-    },
-    { id: 'analytics', label: tr.tabAnalytics, iconName: 'barChart' },
-    {
-      id: 'steps',
-      label: tr.tabSteps,
-      iconName: 'list',
-      badge: turnCount > 0 ? (bridge.host === 'orca' ? fmtTokens(turnCount) : String(turnCount)) : undefined,
-    },
-    { id: 'settings', label: tr.tabSettings, iconName: 'sliders' },
+  const orca = bridge.host === 'orca';
+  const now = Date.now();
+  const latest = orca ? latestSession(state.usage.board, now) : d.latestSession ? { name: d.latestSession.title, agent: '', live: false } : null;
+  const fresh = orca ? freshness({ board: state.usage.board, error: state.usage.error, now, shownSince, en: locale === 'en' }) : null;
+  const tabs: Array<[UiTabId, string, Parameters<typeof icon>[0]]> = [
+    ['overview', tr.tabOverview, 'activity'],
+    ['analytics', tr.tabAnalytics, 'barChart'],
+    ['steps', tr.tabSteps, 'list'],
+    ['settings', tr.tabSettings, 'sliders'],
   ];
-
-  const activeIdx = Math.max(
-    0,
-    tabs.findIndex((tab) => tab.id === state.activeTab)
-  );
 
   return `
     <header class="top-deck">
       <div class="top-session-bar">
-        <div class="session-title-wrap">
-          <svg class="brand-dot" viewBox="0 0 128 128" aria-hidden="true">
-            <rect x="8" y="8" width="112" height="112" rx="28" fill="#18202A"/>
-            <path d="M 34 86 A 36 36 0 1 1 94 86" fill="none" stroke="#334155" stroke-width="11" stroke-linecap="round"/>
-            <path d="M 34 86 A 36 36 0 0 1 90 45" fill="none" stroke="#3B82F6" stroke-width="11" stroke-linecap="round"/>
-            <line x1="64" y1="68" x2="85" y2="48" stroke="#F8FAFC" stroke-width="6" stroke-linecap="round"/>
-            <circle cx="64" cy="68" r="7" fill="#F8FAFC"/>
-          </svg>
-          <span class="session-title-text" title="${esc(sessionHeadline)}">${esc(sessionHeadline)}</span>
-        </div>
-
-        <div class="top-actions">
-          <button
-            class="mini-pill-btn"
-            data-action="toggle-locale"
-            title="${esc(tr.langToggleTitle)}"
-          >${locale === 'vi' ? 'VI' : 'EN'}</button>
-          <button
-            class="mini-pill-btn"
-            data-action="toggle-currency"
-            title="${esc(tr.currencyToggleTitle)}"
-          >${esc(d.settings.currency)}</button>
-          ${
-            state.canSendMessage
-              ? `<button class="icon-btn" data-action="send-chat" title="${esc(tr.sendToChat)}">${icon('send', 13)}</button>`
-              : ''
-          }
-          <button
-            class="icon-btn"
-            data-action="refresh"
-            title="${esc(tr.refresh)}"
-            ${state.busy ? 'disabled' : ''}
-          >${icon('refresh', 13, state.busy ? 'is-spinning' : '')}</button>
-        </div>
+        <span class="top-name" title="${esc(latest ? `${tr.latestPrefix}: ${latest.name}${latest.agent ? `, ${latest.agent}` : ''}` : 'QuotaLens')}">${latest ? `<span>${esc(tr.latestPrefix)} </span><strong>${esc(latest.name)}</strong>` : '<strong>QuotaLens</strong>'}</span>
+        ${latest?.live ? `<span class="pill is-live">${icon('zap', 12)}${locale === 'en' ? 'Running' : 'Đang chạy'}</span>` : ''}
+        ${fresh ? `<span class="top-fresh${fresh.late ? ' is-late' : ''}" title="${esc(state.usage.error)}">${fresh.late ? icon('alertTriangle', 12) : ''}${esc(fresh.text)}</span>` : ''}
+        ${state.canSendMessage ? `<button class="icon-btn" data-action="send-chat" title="${esc(tr.sendToChat)}" aria-label="${esc(tr.sendToChat)}">${icon('send', 14)}</button>` : ''}
+        <button class="icon-btn" data-action="refresh" title="${esc(tr.refresh)}" aria-label="${esc(tr.refresh)}" ${state.busy ? 'disabled' : ''}>${icon('refresh', 14, state.busy ? 'is-spinning' : '')}</button>
       </div>
-
-      <nav class="top-pill-nav" role="tablist" style="--pill-count:${tabs.length};--active-index:${activeIdx}">
-        <div class="pill-glider" aria-hidden="true"></div>
+      <nav class="tabs" role="tablist">
         ${tabs
-          .map(
-            (tab) => `
-          <button
-            class="pill-tab ${state.activeTab === tab.id ? 'is-active' : ''}"
-            data-action="switch-tab"
-            data-tab="${tab.id}"
-            role="tab"
-            aria-selected="${state.activeTab === tab.id}"
-            title="${esc(tab.label)}"
-          >
-            ${icon(tab.iconName, 13)}
-            <span class="pill-tab-label">${esc(tab.label)}</span>
-            ${tab.badge ? `<span class="pill-tab-badge${tab.isAlert ? ' is-alert' : ''}">${esc(tab.badge)}</span>` : ''}
-          </button>
-        `
-          )
+          .map(([id, label, iconName]) => {
+            const active = state.activeTab === id;
+            return `<button class="tab${active ? ' is-active' : ''}" data-action="switch-tab" data-tab="${id}" role="tab" aria-selected="${active}" aria-label="${esc(label)}" title="${esc(label)}">${icon(iconName, 14)}<span>${esc(label)}</span></button>`;
+          })
           .join('')}
       </nav>
     </header>
@@ -444,8 +392,7 @@ function renderTopDeck(d: DashboardPayload): string {
 // Tab 1: Overview (modeled on context.png + widget-quota.png + widget-bento-metrics.png)
 // ---------------------------------------------------------------------------
 function shownAlerts(d: DashboardPayload): DashboardPayload['alerts'] {
-  const board = bridge.host === 'orca' ? state.usage.board : null;
-  return board && measuresLimit(board, 'antigravity') ? d.alerts.filter((a) => !a.id.startsWith('pool:')) : d.alerts;
+  return bridge.host === 'orca' && state.usage.board ? d.alerts.filter((a) => !a.id.startsWith('pool:')) : d.alerts;
 }
 
 function renderAlerts(d: DashboardPayload): string {
@@ -604,8 +551,6 @@ function renderQuotaCard(d: DashboardPayload): string {
         (p) => p.family === 'Gemini' || p.usedPct > 0 || p.stepCount > 0 || p.calibrated
       );
   const hiddenCount = d.quotaPools.length - visiblePools.length;
-  const board = bridge.host === 'orca' ? state.usage.board : null;
-  const measured = Boolean(board && measuresLimit(board, 'antigravity'));
   const guessed = locale === 'en' ? 'Estimated' : 'Ước tính';
 
   let prevFamily = '';
@@ -661,19 +606,11 @@ function renderQuotaCard(d: DashboardPayload): string {
           <span>${esc(tr.quotaTitle)}</span>
           <span title="${esc(tr.quotaPaceHint)}" style="color:var(--text-muted);display:inline-flex;cursor:help">${icon('helpCircle', 12)}</span>
         </div>
-        <span class="panel-meta">${board ? '' : esc(presetObj?.label || d.settings.planPreset)}</span>
+        <span class="panel-meta">${esc(presetObj?.label || d.settings.planPreset)}</span>
       </div>
 
       ${
-        board
-          ? renderLimitGroups(
-              board,
-              poolRowsHtml &&
-                `<div class="sys-note">${locale === 'en' ? 'Computed from a guessed ceiling for plan' : 'Tính từ mức trần đoán trước của gói'} ${esc(presetObj?.label || d.settings.planPreset)}</div>${poolRowsHtml}`,
-              { warnPct: d.settings.alertWarnPct, criticalPct: d.settings.alertCriticalPct },
-              usageFormat()
-            )
-          : visiblePools.length > 0
+        visiblePools.length > 0
             ? poolRowsHtml
             : `<div class="empty-inline">${esc(tr.quotaEmpty)}</div>`
       }
@@ -681,10 +618,10 @@ function renderQuotaCard(d: DashboardPayload): string {
       <div class="quota-legend">
         <div class="quota-legend-items">
           <span class="quota-legend-item"><i class="legend-bar"></i>${esc(tr.quotaLegendUsed)}</span>
-          ${measured ? '' : `<span class="quota-legend-item"><i class="legend-tick"></i>${esc(tr.quotaLegendPace)}</span>`}
+          <span class="quota-legend-item"><i class="legend-tick"></i>${esc(tr.quotaLegendPace)}</span>
         </div>
         ${
-          !measured && (hiddenCount > 0 || state.showEmptyPools)
+          hiddenCount > 0 || state.showEmptyPools
             ? `<button class="link-btn" data-action="toggle-empty-pools">${esc(state.showEmptyPools ? tr.quotaHideEmpty : `${tr.quotaShowEmpty} (+${hiddenCount})`)}</button>`
             : ''
         }
@@ -752,7 +689,7 @@ function renderApiGlanceCard(d: DashboardPayload): string {
                         : p.sync.tierLabel || translateSyncMessage(p.sync.message, p.sync.status, locale);
 
                   return `
-                    <div class="api-glance-row" data-action="switch-tab" data-tab="apis">
+                    <div class="api-glance-row" data-action="switch-tab" data-tab="settings">
                       <div class="api-glance-left">
                         <span class="prov-monogram" style="background:color-mix(in srgb, ${mg.accent} 18%, transparent); color:${mg.accent}">${esc(mg.code)}</span>
                         <span class="dot-sm ${dotCls}"></span>
@@ -774,20 +711,16 @@ function renderApiGlanceCard(d: DashboardPayload): string {
 }
 
 function renderOverviewTab(d: DashboardPayload): string {
-  const board = bridge.host === 'orca' ? state.usage.board : null;
-  if (!board && waitingForUsage()) return waitingNote();
-  const f = usageFormat();
-  const speed = {
-    meanTps: d.kpis.meanTps,
-    points: d.recentSteps.slice(0, 14).reverse().map((s) => s.tps ?? 0).filter((v) => v > 0),
-    range: rangeLabel(d.range, f.en),
-  };
+  if (bridge.host === 'orca' && (state.usage.board || !state.usage.error)) {
+    const view = { board: state.usage.board, now: Date.now(), book: state.book, open: state.open, speed: d.kpis.meanTps, en: getLocale() === 'en' };
+    return renderAlerts(d) + renderMonitor(view, usageFormat());
+  }
   return `
     <div class="view-stack">
       ${usageProblem()}
       ${renderAlerts(d)}
-      ${board ? `<div class="sys-note" role="status">${usageScanNote(board, f)}</div>${renderUsageCards(board, speed, f)}` : renderBentoMetrics(d)}
-      ${board ? renderLatestContext(board, f) : renderContextCard(d)}
+      ${renderBentoMetrics(d)}
+      ${renderContextCard(d)}
       ${renderQuotaCard(d)}
       ${renderApiGlanceCard(d)}
     </div>
@@ -1990,62 +1923,54 @@ function renderModal(d: DashboardPayload): string {
 // ---------------------------------------------------------------------------
 // Root Render & Form Event Binding
 // ---------------------------------------------------------------------------
+let drawn = '';
+
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
-  if (!state.dashboard) {
-    root.innerHTML = `<div class="ql-loading"><div class="ql-spinner"></div><span>${esc(t('vi').loadingText)}</span></div>`;
-    return;
+  let html = `<div class="ql-loading"><div class="ql-spinner"></div><span>${esc(t('vi').loadingText)}</span></div>`;
+  if (state.dashboard) {
+    const d = state.dashboard;
+    const tab = state.activeTab;
+    const body =
+      tab === 'overview' ? renderOverviewTab(d) : tab === 'analytics' ? renderAnalyticsTab(d) : tab === 'steps' ? renderStepsTab(d) : renderApisTab(d) + renderSettingsTab(d);
+    root.className = 'app-shell';
+    html = `${renderTopDeck(d)}<main class="viewport-stage" data-key="tab-${tab}">${body}</main>${renderModal(d)}`;
   }
-
-  const d = state.dashboard;
-  let body = '';
-  if (state.activeTab === 'system') {
-    body = renderSystemTab(
-      { ...state.system, warnPct: d.settings.alertWarnPct, criticalPct: d.settings.alertCriticalPct },
-      { esc, tokens: fmtTokens, money: fmtMoney }
-    );
-  } else if (state.activeTab === 'overview') body = renderOverviewTab(d);
-  else if (state.activeTab === 'apis') body = renderApisTab(d);
-  else if (state.activeTab === 'analytics') body = renderAnalyticsTab(d);
-  else if (state.activeTab === 'steps') body = renderStepsTab(d);
-  else body = renderSettingsTab(d);
-
-  const prevStage = root.querySelector('.viewport-stage') as HTMLElement | null;
-  const savedScrollTop = prevStage ? prevStage.scrollTop : 0;
-
-  root.className = 'app-shell';
-  root.innerHTML = `${renderTopDeck(d)}<main class="viewport-stage">${body}</main>${renderModal(d)}`;
-
-  const nextStage = root.querySelector('.viewport-stage') as HTMLElement | null;
-  if (nextStage && savedScrollTop > 0) {
-    nextStage.scrollTop = savedScrollTop;
-  }
+  if (html === drawn) return;
+  drawn = html;
+  const next = document.createElement('template');
+  next.innerHTML = html;
+  morph(root, next.content);
   bindDynamicInputs();
 }
 
+const bound = new WeakSet<Element>();
+
+function unbound<T extends HTMLElement>(id: string): T | null {
+  const el = document.getElementById(id) as T | null;
+  if (!el || bound.has(el)) return null;
+  bound.add(el);
+  return el;
+}
+
 function bindDynamicInputs(): void {
-  const agentSelect = document.getElementById('ql-agent-filter') as HTMLSelectElement | null;
+  const agentSelect = unbound<HTMLSelectElement>('ql-agent-filter');
   agentSelect?.addEventListener('change', () => {
     state.usage.agent = agentSelect.value;
     render();
     void refreshSystem();
   });
 
-  const searchEl = document.getElementById('ql-step-search') as HTMLInputElement | null;
+  const searchEl = unbound<HTMLInputElement>('ql-step-search');
   if (searchEl) {
     searchEl.addEventListener('input', () => {
       state.stepSearch = searchEl.value;
       render();
-      const restored = document.getElementById('ql-step-search') as HTMLInputElement | null;
-      if (restored) {
-        restored.focus();
-        restored.setSelectionRange(restored.value.length, restored.value.length);
-      }
     });
   }
 
-  const planSelect = document.getElementById('ql-plan-preset') as HTMLSelectElement | null;
+  const planSelect = unbound<HTMLSelectElement>('ql-plan-preset');
   if (planSelect && state.dashboard) {
     planSelect.addEventListener('change', () => {
       if (!state.dashboard) return;
@@ -2054,7 +1979,7 @@ function bindDynamicInputs(): void {
     });
   }
 
-  const calForm = document.getElementById('ql-calibrate-form') as HTMLFormElement | null;
+  const calForm = unbound<HTMLFormElement>('ql-calibrate-form');
   if (calForm) {
     calForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -2073,7 +1998,7 @@ function bindDynamicInputs(): void {
     });
   }
 
-  const settingsForm = document.getElementById('ql-settings-form') as HTMLFormElement | null;
+  const settingsForm = unbound<HTMLFormElement>('ql-settings-form');
   if (settingsForm && state.dashboard) {
     settingsForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -2109,7 +2034,7 @@ function bindDynamicInputs(): void {
     });
   }
 
-  const provForm = document.getElementById('ql-provider-form') as HTMLFormElement | null;
+  const provForm = unbound<HTMLFormElement>('ql-provider-form');
   if (provForm) {
     provForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -2161,7 +2086,7 @@ function bindDynamicInputs(): void {
       if (res) {
         const tr = getDict();
         showToast(activateInAgy ? tr.toastAgyGwEnabled : tr.toastProvSaved);
-        state.activeTab = 'apis';
+        state.activeTab = 'settings';
       }
       render();
     });
@@ -2178,47 +2103,17 @@ document.addEventListener('click', async (ev) => {
 
   switch (action) {
     case 'switch-tab': {
-      const tab = target.dataset.tab as UiTabId;
-      if (tab) {
-        state.activeTab = tab;
-        render();
-        const stage = document.querySelector('.viewport-stage') as HTMLElement | null;
-        if (stage) stage.scrollTop = 0;
-      }
+      state.activeTab = tabOf(target.dataset.tab);
+      render();
+      document.querySelector(`[data-tab="${state.activeTab}"]`)?.scrollIntoView({ block: 'nearest' });
       break;
     }
     case 'refresh':
       await refreshDashboard();
       break;
-    case 'system-range':
-      state.system.range = target.dataset.value as SystemRange;
-      state.system.snapshot = null;
-      render();
-      await refreshSystem();
-      break;
-    case 'system-dim':
-      state.system.dim = target.dataset.value as GroupDim;
-      render();
-      break;
-    case 'toggle-locale': {
-      if (!state.dashboard) break;
-      const nextLocale: LocaleId = state.dashboard.settings.locale === 'vi' ? 'en' : 'vi';
-      await callServer('ql_save_settings', {
-        locale: nextLocale,
-        range: state.range,
-        sourceFilter: state.sourceFilter,
-      });
-      render();
-      break;
-    }
-    case 'toggle-currency': {
-      if (!state.dashboard) break;
-      const next: CurrencyCode = state.dashboard.settings.currency === 'USD' ? 'VND' : 'USD';
-      await callServer('ql_save_settings', {
-        currency: next,
-        range: state.range,
-        sourceFilter: state.sourceFilter,
-      });
+    case 'toggle-open': {
+      const id = target.dataset.id || '';
+      if (!state.open.delete(id)) state.open.add(id);
       render();
       break;
     }
@@ -2499,6 +2394,14 @@ document.addEventListener('click', async (ev) => {
   }
 });
 
+document.addEventListener('submit', (ev) => {
+  const form = ev.target as HTMLFormElement;
+  if (form.dataset.form !== 'rename-account') return;
+  ev.preventDefault();
+  saveBook(renamed(state.book, form.dataset.id || '', String(new FormData(form).get('name') || '')));
+  render();
+});
+
 // Interactive pointer-following hover tooltip on Trend Area Chart
 document.addEventListener('mousemove', (ev) => {
   const hit = (ev.target as Element | null)?.closest?.('.trend-hit') as SVGElement | null;
@@ -2566,7 +2469,7 @@ async function boot(): Promise<void> {
     await bridge.connect({
       onToolInput(args) {
         if (args.tab) {
-          state.activeTab = args.tab;
+          state.activeTab = tabOf(args.tab);
           state.initialTabResolved = true;
         }
         if (args.range) state.range = args.range;
@@ -2576,7 +2479,7 @@ async function boot(): Promise<void> {
         const sc = result?.structuredContent ?? null;
         if (!sc) return;
         if (typeof sc.initialTab === 'string') {
-          state.activeTab = sc.initialTab as UiTabId;
+          state.activeTab = tabOf(sc.initialTab);
           state.initialTabResolved = true;
         }
         if (sc.providerPresets) {
@@ -2611,16 +2514,19 @@ async function boot(): Promise<void> {
     });
     state.canSendMessage = bridge.canSendMessage;
     state.canSaveFile = bridge.canSaveFile;
+    try {
+      state.book = readBook(await bridge.load('accounts'));
+      bookReady = true;
+    } catch {
+      showToast(getLocale() === 'en' ? 'Saved account names are unavailable' : 'Không đọc được tên tài khoản đã lưu');
+    }
     if (!state.dashboard) {
       await refreshDashboard();
-      if (bridge.host === 'orca' && !state.initialTabResolved) {
-        state.activeTab = 'system';
-        state.initialTabResolved = true;
-        render();
-      }
     } else {
       render();
     }
+
+    if (bridge.host === 'orca') startLive();
 
     // Quiet 15s live auto-refresh on Antigravity (Orca already pushes via worker timer)
     if (bridge.host !== 'orca') {
@@ -2662,6 +2568,7 @@ async function boot(): Promise<void> {
     const root = document.getElementById('app');
     if (root) {
       const tr = getDict();
+      drawn = '';
       root.innerHTML = `<div class="panel"><div class="empty-box"><div class="empty-box-title">${esc(tr.connectErrorTitle)}</div><div>${esc(err instanceof Error ? err.message : String(err))}</div></div></div>`;
     }
   }

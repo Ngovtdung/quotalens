@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { detectStepAnomalies } from '../server/metrics.js';
@@ -10,6 +10,7 @@ import type { SystemAgent } from './readers.js';
 import { UsageStore, type ScanResult, type ScanRoots, type UsageRow } from './store.js';
 import type {
   AccountCard,
+  ActiveSession,
   AgentLimits,
   ExtraSource,
   GroupDim,
@@ -29,7 +30,13 @@ export { mergeLimits, tightestLimit } from './limits.js';
 export { UsageStore } from './store.js';
 
 const DAY_MS = 86_400_000;
-const TICK_SEC = 60;
+const TICK_SEC = 5;
+const FIRST_SCAN_SEC = 60;
+const LIVE_SCAN_SEC = 15;
+const WATCH_SEC = 40;
+const QUIET_TICKS = 12;
+const ACTIVE_MS = 10 * 60_000;
+const MAX_ACTIVE = 8;
 const DEFAULT_SCAN_SEC = 300;
 const MAX_ROWS = 40;
 const MAX_TURNS = 150;
@@ -238,7 +245,12 @@ export class SystemMonitor {
   private limitProblem = '';
   private running: Promise<boolean> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private idleSec = Infinity;
+  private onTick: ((changed: boolean) => void) | null = null;
+  private idleSec = 0;
+  private watchSec = 0;
+  private quietTicks = 0;
+  private limitsMark = '';
+  private limitsDoubt = false;
   private cached: { rev: number; at: number; rows: UsageRow[] } | null = null;
   private readonly home: string;
   private readonly orcaDir: string;
@@ -246,7 +258,9 @@ export class SystemMonitor {
 
   static async create(options: MonitorOptions): Promise<SystemMonitor> {
     mkdirSync(options.dataDir, { recursive: true });
-    return new SystemMonitor(options, await UsageStore.open(join(options.dataDir, 'system-index.db')));
+    const monitor = new SystemMonitor(options, await UsageStore.open(join(options.dataDir, 'system-index.db')));
+    await monitor.readLimits(true);
+    return monitor;
   }
 
   private constructor(private options: MonitorOptions, private store: UsageStore) {
@@ -260,14 +274,59 @@ export class SystemMonitor {
   }
 
   start(onTick: (changed: boolean) => void): void {
-    this.timer = setInterval(() => {
-      this.idleSec += TICK_SEC;
-      const every = this.scanEverySec();
-      if (every <= 0 || this.idleSec < every) return onTick(false);
-      this.idleSec = 0;
-      void this.refresh().then(onTick);
-    }, TICK_SEC * 1000);
+    this.onTick = onTick;
+    this.timer = setInterval(() => this.tick(), TICK_SEC * 1000);
     this.timer.unref?.();
+  }
+
+  watch(now = false): void {
+    const reopened = this.watchSec <= 0;
+    this.watchSec = WATCH_SEC;
+    if (now || reopened) setTimeout(() => this.tick(true), 0).unref?.();
+  }
+
+  private tick(force = false): void {
+    if (!this.store.isOpen || !this.onTick) return;
+    if (!force) {
+      this.idleSec += TICK_SEC;
+      this.watchSec -= TICK_SEC;
+    }
+    const every = this.scanEverySec();
+    const due = this.watchSec > 0 ? Math.min(every, LIVE_SCAN_SEC) : this.scan ? every : FIRST_SCAN_SEC;
+    if (every > 0 && !this.running && (force || this.idleSec >= due)) {
+      this.idleSec = 0;
+      void this.refresh().then((changed) => {
+        this.idleSec = 0;
+        this.onTick?.(changed || force);
+      });
+      return;
+    }
+    void this.readLimits().then((changed) => {
+      this.quietTicks = changed ? 0 : this.quietTicks + 1;
+      if (!changed && this.quietTicks < QUIET_TICKS) return;
+      this.quietTicks = 0;
+      if (this.store.isOpen) this.onTick?.(changed);
+    });
+  }
+
+  private async readLimits(force = false): Promise<boolean> {
+    try {
+      const st = lstatSync(join(this.orcaDir, 'orca-usage-readings.json'), { throwIfNoEntry: false });
+      const mark = st ? `${st.mtimeMs}|${st.size}` : '';
+      if (!force && !this.limitsDoubt && mark === this.limitsMark) return false;
+      const got = await orcaReadings(this.orcaDir).collect(this.now());
+      const held = this.extraLimits.get(ORCA_READINGS) || [];
+      this.limitsMark = mark;
+      this.limitsDoubt = Boolean(got.problem) && held.length > 0 && !this.limitsDoubt;
+      if (this.limitsDoubt) return false;
+      const before = JSON.stringify([held, this.limitProblem]);
+      this.extraLimits.set(ORCA_READINGS, got.limits || []);
+      this.limitProblem = got.problem ?? '';
+      return before !== JSON.stringify([got.limits, this.limitProblem]);
+    } catch {
+      this.options.log?.(`system source ${ORCA_READINGS}: lỗi`);
+      return false;
+    }
   }
 
   async dispose(): Promise<void> {
@@ -319,12 +378,12 @@ export class SystemMonitor {
 
   private async doRefresh(): Promise<boolean> {
     const limitsBefore = JSON.stringify([...this.extraLimits]);
-    for (const source of [orcaReadings(this.orcaDir), ...(this.options.sources || [])]) {
+    await this.readLimits(true);
+    for (const source of this.options.sources || []) {
       try {
         const got = await source.collect(this.now());
         if (!this.store.isOpen) return false;
         if (got.limits) this.extraLimits.set(source.id, got.limits);
-        if (source.id === ORCA_READINGS) this.limitProblem = got.problem ?? '';
         if (got.launches) this.store.saveLaunches(got.launches);
       } catch {
         this.options.log?.(`system source ${source.id}: lỗi`);
@@ -537,6 +596,12 @@ export class SystemMonitor {
         week: sumUsage(entries('7d')),
         weekKeys: dayKeys(this.rangeStart('7d'), now),
         weekSeries: cellsBy(entries('7d'), (p) => p.day),
+        weekCache: dayKeys(this.rangeStart('7d'), now).map((day) => {
+          const u = sumUsage(entries('7d').filter((p) => p.day === day));
+          const prompt = u.input + u.cacheRead + u.cacheWrite;
+          return prompt > 0 ? (u.cacheRead / prompt) * 100 : null;
+        }),
+        active: this.activeSessions(proxied, dirs),
         latest: newest
           ? {
               agent: newest.agent,
@@ -549,8 +614,20 @@ export class SystemMonitor {
         limits: this.agentLimits(input),
       },
       scanning: { ...this.scanState },
+      scanOff: this.scanEverySec() <= 0,
       lastScan: this.store.getMeta('lastScan'),
     };
+  }
+
+  private activeSessions(proxied: UsageStepRecord[], dirs: Map<string, string>): ActiveSession[] {
+    const since = this.now() - ACTIVE_MS;
+    const seen = new Map<string, ActiveSession>();
+    for (const r of this.turns('all', '', MAX_TURNS, proxied, dirs)) {
+      const key = `${r.agent}|${r.session}`;
+      if (r.ts < since || seen.has(key)) continue;
+      seen.set(key, { agent: r.agent, label: agentLabel(r.agent), session: r.session, dir: r.dir, model: r.model, lastTs: r.ts });
+    }
+    return [...seen.values()].slice(0, MAX_ACTIVE);
   }
 
   private turns(range: RangeId, agent: string, limit: number, proxied: UsageStepRecord[], dirs: Map<string, string>): TurnRow[] {
@@ -600,7 +677,7 @@ export class SystemMonitor {
     return this.limitProblem || 'Chưa lấy được: Orca chưa ghi số hạn mức nào';
   }
 
-  private byAccount(limits: Limit[]): Array<{ account: string; limits: Limit[]; reason: string }> {
+  private byAccount(limits: Limit[]): Array<{ id: string; limits: Limit[]; reason: string; renewedAt: number | null }> {
     const newest = (list: Limit[]) => Math.max(...list.map((l) => l.readAt));
     return [...new Set(limits.map((l) => l.account))]
       .map((account) => limits.filter((l) => l.account === account).sort((a, b) => a.pool.localeCompare(b.pool) || a.windowMinutes - b.windowMinutes))
@@ -608,7 +685,14 @@ export class SystemMonitor {
       .map((own) => {
         const over = own.every((l) => l.source === ORCA_READINGS && l.usedPct === null);
         const last = own.reduce((a, b) => (b.readAt > a.readAt ? b : a));
-        return { account: own[0].account, limits: over ? [] : own, reason: over ? last.reason || '' : '' };
+        const resets = own.map((l) => l.resetsAt ?? Infinity);
+        const latest = Math.max(...resets);
+        return {
+          id: own[0].account,
+          limits: over ? [] : own,
+          reason: over ? last.reason || '' : '',
+          renewedAt: over && latest <= this.now() && this.now() - latest < DAY_MS ? latest : null,
+        };
       });
   }
 
@@ -622,12 +706,12 @@ export class SystemMonitor {
       const own = limits.filter((l) => l.agent === agent);
       const label = agentLabel(agent);
       if (own.length === 0) {
-        return [{ agent, label, account: '', limits: [], reason: agent === 'api' ? 'Chưa đặt ngân sách tháng' : this.limitGap(agent, limits) }];
+        return [{ agent, id: '', label, account: '', renewedAt: null, limits: [], reason: agent === 'api' ? 'Chưa đặt ngân sách tháng' : this.limitGap(agent, limits) }];
       }
-      return this.byAccount(own).map(({ account, ...rest }) => ({
+      return this.byAccount(own).map((rest) => ({
         agent,
         label,
-        account: agent === 'codex' && !account ? LATEST_CODEX : this.accountLabel(agent, account, input),
+        account: agent === 'codex' && !rest.id ? LATEST_CODEX : this.accountLabel(agent, rest.id, input),
         ...rest,
       }));
     });

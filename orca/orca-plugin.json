@@ -72,7 +72,7 @@
       {
         "key": "systemScanIntervalSec",
         "title": "System Log Scan Interval (seconds)",
-        "description": "How often QuotaLens reads new local agent log lines, rounded up to whole minutes (0 = off). The first scan starts one minute after launch.",
+        "description": "How often QuotaLens reads new local agent log lines, rounded up to whole minutes (0 = off). The first scan starts one minute after launch. While the panel is open, new lines are read about every 15 seconds unless this is 0.",
         "type": "integer",
         "default": 300,
         "minimum": 0,

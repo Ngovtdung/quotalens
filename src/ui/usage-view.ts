@@ -1,28 +1,18 @@
 import type { AnomalyCode, RangeId, UsageStepRecord } from '../shared/types.js';
-import type { TurnRow, UsageBoard, UsageCell, UsageTotals } from '../system/types.js';
-import { renderHeatmapHtml, renderSparklineSvg } from './charts.js';
+import type { TurnRow, UsageBoard, UsageTotals } from '../system/types.js';
+import { renderHeatmapHtml } from './charts.js';
 import { icon } from './icons.js';
 import {
-  badge,
   clock,
   costText,
   groupRows,
-  limitRow,
-  segmented,
   shortDay,
   stackChart,
   type SystemViewFormat,
-  type SystemViewState,
 } from './system-view.js';
 
 export interface UsageFormat extends SystemViewFormat {
   en: boolean;
-}
-
-export interface SpeedInfo {
-  meanTps: number | null;
-  points: number[];
-  range: string;
 }
 
 export interface StatsState {
@@ -68,139 +58,6 @@ function cost(u: UsageTotals, f: UsageFormat): string {
 function hitRate(u: UsageTotals, f: UsageFormat): string {
   const prompt = u.input + u.cacheRead + u.cacheWrite;
   return prompt > 0 ? `${((u.cacheRead / prompt) * 100).toFixed(1)}%` : speaker(f)('chưa có số', 'no data');
-}
-
-function perKey(keys: string[], cells: UsageCell[]): number[] {
-  const sums = new Map(keys.map((k) => [k, 0]));
-  for (const c of cells) sums.set(c.key, (sums.get(c.key) ?? 0) + (c.costUsd ?? 0));
-  return keys.map((k) => sums.get(k) ?? 0);
-}
-
-export function usageScanNote(b: UsageBoard, f: UsageFormat): string {
-  const say = speaker(f);
-  if (b.scanning.active) {
-    const pct = b.scanning.totalBytes > 0 ? ` ${Math.floor((b.scanning.doneBytes / b.scanning.totalBytes) * 100)}%` : '';
-    return b.lastScan
-      ? say(`Đang cập nhật${pct}`, `Updating${pct}`)
-      : say(`Đang quét nhật ký lần đầu${pct}, số bên dưới chưa đủ`, `First log scan${pct}, figures below are incomplete`);
-  }
-  if (b.lastScan) return say(`Cập nhật ${clock(b.lastScan.at)}`, `Updated ${clock(b.lastScan.at)}`);
-  return say('Chưa quét nhật ký lần nào, chưa có số toàn máy', 'Logs not scanned yet, no machine-wide figures');
-}
-
-export function renderUsageCards(b: UsageBoard, speed: SpeedInfo, f: UsageFormat): string {
-  const say = speaker(f);
-  const none = say('chưa có số', 'no data');
-  const { today, week, weekKeys, weekSeries, latest } = b.overview;
-  const tile = (label: string, value: string, tone: string, sub: string, line = '') => `
-    <div class="bento-tile">
-      <div class="bento-label">${label}</div>
-      <div class="bento-value-row"><span class="bento-value${value === none ? ' is-missing' : tone}">${value}</span></div>
-      ${line}
-      <div class="bento-sub is-wrap">${sub}</div>
-    </div>`;
-  const ready = Boolean(b.lastScan) || week.turns > 0;
-  return `
-    <div class="bento-grid">
-      ${tile(
-        `${say('Tốc độ TB', 'Avg speed')} · ${speed.range}`,
-        speed.meanTps === null ? none : `${speed.meanTps} <span class="bento-unit">tok/s</span>`,
-        ' is-ok',
-        speed.meanTps === null
-          ? say('Nhật ký không ghi thời lượng lượt', 'Logs do not record turn duration')
-          : say('Ước tính, chỉ Antigravity và API qua proxy', 'Estimated, only Antigravity and proxied API'),
-        speed.points.length >= 2 ? renderSparklineSvg(speed.points, 'var(--metric-ok)') : ''
-      )}
-      ${tile(
-        say('Hôm nay', 'Today'),
-        !ready ? none : today.turns > 0 ? cost({ ...today, unpricedTurns: 0 }, f) : f.money(0),
-        '',
-        `${f.tokens(today.tokens)} token · ${amount(today.turns, f)} ${say('lượt, quy đổi', 'turns, equivalent')}${today.unpricedTurns > 0 && today.costUsd !== null ? say(`, thiếu ${amount(today.unpricedTurns, f)} lượt chưa có giá`, `, ${amount(today.unpricedTurns, f)} unpriced`) : ''}`,
-        week.costUsd !== null ? `<div title="${say('Chi phí quy đổi từng ngày, 7 ngày', 'Daily equivalent cost, 7 days')}">${renderSparklineSvg(perKey(weekKeys, weekSeries))}</div>` : ''
-      )}
-      ${tile(
-        `Cache hit · ${say('7 ngày', '7 days')}`,
-        hitRate(week, f),
-        ' is-ok',
-        week.savedUsd === null ? say('Mọi agent', 'All agents') : `${say('Mọi agent, đỡ', 'All agents, saved')} ${f.money(week.savedUsd)} ${say('quy đổi', 'equivalent')}`
-      )}
-      ${
-        latest
-          ? tile(
-              say('Phiên mới nhất', 'Latest session'),
-              cost({ ...latest.usage, unpricedTurns: 0 }, f),
-              '',
-              f.esc(`${latest.label} · ${latest.turn.model} · ${f.tokens(latest.usage.tokens)} token`)
-            )
-          : tile(say('Phiên mới nhất', 'Latest session'), none, '', say('Chưa thấy lượt nào', 'No turns found'))
-      }
-    </div>`;
-}
-
-export function renderLatestContext(b: UsageBoard, f: UsageFormat): string {
-  const say = speaker(f);
-  const { latest } = b.overview;
-  if (!latest) return '';
-  const { turn } = latest;
-  const used = turn.input + turn.cacheRead + turn.cacheWrite;
-  const limit = turn.contextLimit;
-  const denom = Math.max(limit ?? 0, used + turn.output, 1);
-  const segs: Array<[string, number, string]> = [
-    [say('Input mới', 'New input'), turn.input, 'var(--ctx-input)'],
-    [say('Đọc cache', 'Cache read'), turn.cacheRead, 'var(--ctx-cached)'],
-    [say('Ghi cache', 'Cache write'), turn.cacheWrite, 'var(--ctx-thinking)'],
-    [say('Đầu ra, gồm suy luận', 'Output, incl. thinking'), turn.output, 'var(--ctx-output)'],
-  ];
-  return `
-    <section class="panel">
-      <div class="panel-header">
-        <div class="panel-title">${icon('layers', 13)}<span>${say('Ngữ cảnh phiên', 'Session context')}</span><span class="badge is-accent">${f.esc(latest.label)}</span></div>
-        <span class="panel-meta">${f.tokens(used)} / ${limit ? `${f.tokens(limit)} (${((used / limit) * 100).toFixed(1)}%)` : say('chưa rõ trần', 'limit unknown')}</span>
-      </div>
-      <div class="ctx-seg-track">
-        ${segs.filter(([, n]) => n > 0).map(([label, n, color]) => `<div class="ctx-seg" style="width:${Math.max(1.2, (n / denom) * 100).toFixed(2)}%; background:${color}" title="${label}: ${f.tokens(n)}"></div>`).join('')}
-      </div>
-      <div class="ctx-legend-grid">
-        ${segs.map(([label, n, color]) => `<div class="ctx-legend-item"><span class="ctx-legend-left"><span class="swatch" style="background:${color}"></span><span>${label}</span></span><strong>${f.tokens(n)}</strong></div>`).join('')}
-      </div>
-      <div class="sys-note">${f.esc(turn.model)} · ${say('phiên', 'session')} ${f.esc(latest.session.slice(0, 8))} · ${say('lượt cuối', 'last turn')} ${clock(turn.ts)}</div>
-    </section>`;
-}
-
-export const measuresLimit = (b: UsageBoard, agent: string) =>
-  b.overview.limits.some((g) => g.agent === agent && g.limits.some((l) => l.usedPct !== null));
-
-export function renderLimitGroups(
-  b: UsageBoard,
-  antigravityRows: string,
-  v: Pick<SystemViewState, 'warnPct' | 'criticalPct'>,
-  f: UsageFormat
-): string {
-  const say = speaker(f);
-  const present = new Set(b.agents.map((a) => a.id));
-  const guess = measuresLimit(b, 'antigravity') ? '' : antigravityRows;
-  const guessAt = b.overview.limits.find((g) => g.agent === 'antigravity');
-  const shown = b.overview.limits.filter(
-    (g) => present.has(g.agent) || g.limits.length > 0 || g.account !== '' || (g === guessAt && guess)
-  );
-  const absent = b.overview.limits.filter((g) => !shown.includes(g));
-  return `
-    ${shown
-      .map((g) => {
-        const body =
-          g === guessAt && guess
-            ? guess
-            : g.limits.length > 0
-              ? g.limits.map((l) => limitRow(l, v, f, b.generatedAt)).join('')
-              : `<div class="sys-reason">${badge('unavailable')}<span class="sys-note">${f.esc(g.reason)}</span></div>`;
-        return `
-          <div class="sys-account">
-            <div class="quota-head"><span class="quota-name">${f.esc(g.label)}</span><span class="quota-right">${f.esc(g.account)}</span></div>
-            ${body}
-          </div>`;
-      })
-      .join('')}
-    ${absent.length > 0 ? `<div class="sys-note">${say('Không thấy lượt nào trong 32 ngày', 'No turns in the last 32 days')}: ${absent.map((g) => f.esc(g.label)).join(', ')}.</div>` : ''}`;
 }
 
 export function agentFilter(b: UsageBoard, f: UsageFormat): string {
@@ -268,7 +125,6 @@ export function renderUsageStats(b: UsageBoard, v: StatsState, f: UsageFormat): 
             <button class="mini-pill-btn" data-action="export" data-format="json" title="JSON">JSON</button>
           </span>
         </div>
-        <div class="sys-note" role="status">${usageScanNote(b, f)}</div>
         <div class="analytics-kpi-grid">
           ${kpi(say('Tổng token', 'Total tokens'), f.tokens(u.tokens), `${amount(u.turns, f)} ${say('lượt', 'turns')}`)}
           ${kpi(say('Chi phí quy đổi', 'Equivalent cost'), cost({ ...u, unpricedTurns: 0 }, f), say('ước tính', 'estimated'))}

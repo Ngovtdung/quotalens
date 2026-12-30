@@ -653,7 +653,10 @@ export async function createOrcaWorkerRuntime(
   );
 
   disposables.push(
-    orca.panels.handle('ql_get_usage', async (input) => ({ usage: readUsage(input?.range, input?.agent) }))
+    orca.panels.handle('ql_get_usage', async (input) => {
+      system?.watch(input?.fresh === true);
+      return { usage: readUsage(input?.range, input?.agent) };
+    })
   );
 
   disposables.push(

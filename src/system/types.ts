@@ -127,10 +127,21 @@ export interface LatestSession {
 
 export interface AgentLimits {
   agent: string;
+  id: string;
   label: string;
   account: string;
+  renewedAt: number | null;
   limits: Limit[];
   reason: string;
+}
+
+export interface ActiveSession {
+  agent: string;
+  label: string;
+  session: string;
+  dir: string;
+  model: string;
+  lastTs: number;
 }
 
 export interface UsageBoard {
@@ -151,9 +162,12 @@ export interface UsageBoard {
     week: UsageTotals;
     weekKeys: string[];
     weekSeries: UsageCell[];
+    weekCache: Array<number | null>;
+    active: ActiveSession[];
     latest: LatestSession | null;
     limits: AgentLimits[];
   };
   scanning: SystemSnapshot['scanning'];
+  scanOff: boolean;
   lastScan: ScanSummary | null;
 }

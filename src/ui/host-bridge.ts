@@ -42,6 +42,10 @@ interface OrcaFrameApi {
     on(event: string, handler: (payload: unknown) => void): OrcaFrameDisposable;
   };
   on?: (event: string, handler: (payload: unknown) => void) => OrcaFrameDisposable;
+  storage?: {
+    get(key: string): Promise<unknown>;
+    set(key: string, value: unknown): Promise<void>;
+  };
   files?: {
     saveAs(params: {
       suggestedName: string;
@@ -59,6 +63,8 @@ export interface QuotaLensHostBridge {
   callTool(name: string, args?: Record<string, unknown>): Promise<HostToolResult>;
   sendMessage(text: string): Promise<void>;
   saveFile(filename: string, mimeType: string, text: string): Promise<'saved' | 'cancelled' | 'unsupported'>;
+  load(key: string): Promise<unknown>;
+  save(key: string, value: unknown): Promise<void>;
 }
 
 function getOrcaFrame(): OrcaFrameApi | null {
@@ -142,6 +148,13 @@ export function createHostBridge(): QuotaLensHostBridge {
           };
         }
       },
+      async load(key: string): Promise<unknown> {
+        return (await orca.storage?.get(key)) ?? null;
+      },
+      async save(key: string, value: unknown): Promise<void> {
+        if (!orca.storage) throw new Error('storage unavailable');
+        await orca.storage.set(key, value);
+      },
       async sendMessage(): Promise<void> {
         throw new Error('sendMessage is not supported in Orca panels.');
       },
@@ -215,6 +228,8 @@ export function createHostBridge(): QuotaLensHostBridge {
         structuredContent: (res.structuredContent ?? null) as Record<string, unknown> | null,
       };
     },
+    load: async () => null,
+    save: async () => {},
     async sendMessage(text: string): Promise<void> {
       await app.sendMessage({
         role: 'user',

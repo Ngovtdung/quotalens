@@ -16,7 +16,7 @@ export const STRINGS = {
     sendToChat: 'Gửi vào chat',
     langToggleTitle: 'Chuyển ngôn ngữ (Tiếng Việt / English)',
     currencyToggleTitle: 'Đổi đơn vị tiền tệ',
-    loadingText: 'Đang tải dữ liệu QuotaLens…',
+    loadingText: 'Đang đọc số liệu',
     connectErrorTitle: 'Không thể kết nối',
 
     // Bento KPIs

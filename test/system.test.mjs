@@ -1101,25 +1101,25 @@ test('Worker: bảng số và báo cáo xuất ra dùng số toàn máy; nhịp 
 
 const viewFormat = { esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'), tokens: String, money: (n) => (n === null ? '—' : `$${n}`), en: false };
 
-test('Giám sát: tốc độ thiếu thì ghi chưa có số, phiên mới nhất ghi agent, Claude không vẽ vạch 0%', async () => {
-  const V = await load('src/ui/usage-view.ts', 'view3.mjs');
+const monitorHtml = async (name, board, over = {}) => {
+  const M = await load('src/ui/monitor-view.ts', name);
+  return M.renderMonitor({ board, now: NOW, book: M.numbered(M.readBook(null), board.overview.limits), open: new Set(['silent']), speed: null, en: false, ...over }, await uiFormat());
+};
+
+test('Giám sát: tốc độ thiếu thì thay bằng số lượt, ngữ cảnh là của phiên mới nhất, Claude thiếu số thì ghi lý do chứ không vẽ vạch 0%', async () => {
   const dir = tempDir();
   wholeMachine(dir);
   const mon = await makeMonitor(dir);
   await mon.refresh();
   const board = mon.usage({ range: '7d', agent: '' }, withProxy);
-  const cards = V.renderUsageCards(board, { meanTps: null, points: [], range: '7 ngày' }, viewFormat);
-  assert.match(cards, /chưa có số/);
-  assert.match(cards, /Codex/);
-  assert.ok(cards.includes(`$${board.overview.today.costUsd}`));
-  assert.match(V.renderUsageCards(board, { meanTps: 104.5, points: [1, 2], range: '7 ngày' }, viewFormat), /chỉ Antigravity/i);
-  assert.match(V.renderLatestContext(board, viewFormat), /Codex/);
-  const quota = V.renderLimitGroups(board, '<p>VACH-ANTIGRAVITY</p>', { warnPct: 75, criticalPct: 90 }, viewFormat);
-  const claude = quota.slice(quota.indexOf('Claude Code'), quota.indexOf('Codex'));
-  assert.match(claude, /không thấy tệp hạn mức/);
-  assert.equal(claude.includes('quota-track'), false);
-  assert.match(quota, /VACH-ANTIGRAVITY/);
-  assert.match(quota, /Đo thật/);
+  const html = await monitorHtml('view3.mjs', board);
+  assert.match(html, /Lượt hôm nay/);
+  assert.equal(html.includes('tok/s'), false);
+  assert.match(await monitorHtml('view3.mjs', board, { speed: 104.5 }), /tok\/s/);
+  assert.match(html, /gpt-6\.3-astra/);
+  const quiet = html.slice(html.indexOf('nguồn chưa có số mới'));
+  assert.match(quiet, /Claude<\/dt><dd>[^<]*không thấy tệp hạn mức/);
+  assert.equal((html.match(/role="meter"/g) || []).length, 1);
   await mon.dispose();
 });
 
@@ -1148,7 +1148,6 @@ test('Thống kê và Chi tiết: có bộ lọc agent, thiếu giá thì ghi r�
 });
 
 test('Trần ngữ cảnh: Claude 4.6 trở lên là 1M; số đo vượt trần trong bảng thì ghi chưa rõ trần, không vẽ quá 100%', async () => {
-  const V = await load('src/ui/usage-view.ts', 'view5.mjs');
   const dir = tempDir();
   const usage = { input_tokens: 9_800, cache_read_input_tokens: 300_000 };
   writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'a.jsonl'), [
@@ -1162,9 +1161,9 @@ test('Trần ngữ cảnh: Claude 4.6 trở lên là 1M; số đo vượt trần
     ['claude-haiku-4-5', null, false],
     ['claude-opus-5-6', 1_000_000, false],
   ]);
-  const html = V.renderLatestContext(board, viewFormat);
+  const html = await monitorHtml('view5.mjs', board);
   assert.match(html, /chưa rõ trần/);
-  assert.equal(/\(\d+\.\d%\)/.test(html), false);
+  assert.equal(/\([\d,]+%\)/.test(html), false);
   await mon.dispose();
 });
 
@@ -1187,7 +1186,6 @@ const orcaSeries = () => ({
 const limitGroups = (mon, agent) => mon.usage({ range: '7d', agent: '' }, noInput).overview.limits.filter((g) => g.agent === agent);
 
 test('Hạn mức Orca: mỗi hồ sơ một nhóm, đúng phần trăm, giờ đặt lại và loại cửa sổ', async () => {
-  const V = await load('src/ui/usage-view.ts', 'view6.mjs');
   const dir = tempDir();
   wholeMachine(dir);
   writeReadings(dir, orcaSeries());
@@ -1204,15 +1202,11 @@ test('Hạn mức Orca: mỗi hồ sơ một nhóm, đúng phần trăm, giờ �
   assert.match(limitGroups(mon, 'agy')[0].reason, /nhóm Antigravity/);
   const best = mon.snapshot('7d', noInput).tightest;
   assert.deepEqual([best.agent, best.usedPct, best.label], ['claude', 81, 'Hồ sơ 11111111']);
-  const v = { warnPct: 75, criticalPct: 90 };
-  const html = V.renderLimitGroups(mon.usage({ range: '7d', agent: '' }, noInput), '<p>VACH-UOC-TINH</p>', v, viewFormat);
-  assert.equal(html.includes('VACH-UOC-TINH'), false);
-  assert.match(html, /81%/);
+  assert.match(await monitorHtml('view6.mjs', mon.usage({ range: '7d', agent: '' }, noInput)), /81%/);
   await mon.dispose();
 });
 
 test('Hạn mức Orca: tệp thiếu, hỏng, đổi định dạng hay quá 1 MB thì ghi lý do, phần khác vẫn chạy', async () => {
-  const V = await load('src/ui/usage-view.ts', 'view7.mjs');
   const cases = [
     [null, /không thấy/i],
     ['{"version":1,', /không đọc được/i],
@@ -1232,7 +1226,7 @@ test('Hạn mức Orca: tệp thiếu, hỏng, đổi định dạng hay quá 1 
     assert.match(g.reason, why);
     const board = mon.usage({ range: '7d', agent: '' }, withProxy);
     assert.equal(board.totals.turns, 5);
-    assert.match(V.renderLimitGroups(board, '<p>VACH-UOC-TINH</p>', { warnPct: 75, criticalPct: 90 }, viewFormat), /VACH-UOC-TINH/);
+    assert.match(await monitorHtml('view7.mjs', board), why);
     await mon.dispose();
   }
 });
@@ -1302,4 +1296,192 @@ test('Worker: đọc số toàn máy lỗi thì báo cáo xuất và tóm tắt 
   assert.equal(typeof (await run.get('quotalens.summary')()), 'string');
   assert.ok(mock.logs.some((l) => /SQLITE_CORRUPT/.test(l)));
   await rt.dispose();
+});
+
+const uiFormat = async (over = {}) => {
+  const F = await load('src/ui/format.ts', 'format.mjs');
+  return { esc: viewFormat.esc, ...F.numberFormat({ en: false, currency: 'USD', rate: 1, ...over }) };
+};
+const H = (pool, windowMinutes, usedPct, resetsAt, readAt = NOW - 60_000) => ({
+  agent: 'claude', account: 'a', pool, windowMinutes, usedPct, resetsAt, readAt, status: usedPct === null ? 'unavailable' : 'measured', source: 'orca-readings',
+});
+const G = (id, limits, over = {}) => ({ agent: 'claude', id, label: 'Claude Code', account: `Hồ sơ ${id}`, renewedAt: null, limits, reason: '', ...over });
+const boardOf = (groups, over = {}) => ({
+  generatedAt: NOW, range: '7d', agent: '', agents: [{ id: 'claude', label: 'Claude Code' }], totals: {}, scanOff: false,
+  scanning: { active: false, doneBytes: 0, totalBytes: 0 }, lastScan: { at: NOW - 5_000, ms: 1, bytes: 1, files: 1 },
+  ...over,
+  overview: {
+    today: { turns: 1846, input: 100, cacheRead: 800, cacheWrite: 100, output: 10, tokens: 390_800_000, costUsd: 11_550.48, savedUsd: 1, unpricedTurns: 0, lastTs: NOW },
+    week: {}, weekKeys: [], weekSeries: [], weekCache: [], active: [], latest: null, limits: groups, ...over.overview,
+  },
+});
+
+test('Định dạng số: một kiểu cho tiếng Việt, một kiểu cho tiếng Anh, tiền từ 100 không ghi lẻ', async () => {
+  const vi = await uiFormat();
+  assert.deepEqual([11_550.48, 130.3, 99.5, 13.05, 0.0469, 0.0012, 0, null].map(vi.money), ['11.550 $', '130 $', '99,50 $', '13,05 $', '0,047 $', '0,0012 $', '0 $', '—']);
+  assert.deepEqual([390_770_000, 19_700_000_000, 1_000_000, 999_960, 337_000, 950, 0].map(vi.tokens), ['390,8M', '19,7B', '1M', '1M', '337K', '950', '0']);
+  assert.equal(vi.count(1846), '1.846');
+  assert.equal(vi.pct(33.72), '33,7%');
+  const en = await uiFormat({ en: true });
+  assert.deepEqual([en.money(11_550.48), en.money(13.05), en.tokens(390_770_000), en.count(1846), en.pct(33.72)], ['$11,550', '$13.05', '390.8M', '1,846', '33.7%']);
+  assert.equal((await uiFormat({ currency: 'VND', rate: 25_000 })).money(2), '50.000 ₫');
+});
+
+test('Vạch thời gian: tính từ giờ đặt lại và độ dài cửa sổ, thiếu giờ đặt lại hay đã qua thì không có vạch', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview1.mjs');
+  assert.equal(M.elapsedPct(H('', 300, 81, NOW + HOUR), NOW), 80);
+  assert.equal(M.elapsedPct(H('', 300, 81, NOW + HOUR), NOW + 30 * 60_000), 90);
+  assert.equal(M.elapsedPct(H('', 300, 81, null), NOW), null);
+  assert.equal(M.elapsedPct(H('', 300, 81, NOW - 1), NOW), null);
+  assert.equal(M.elapsedPct(H('', 300, 0, NOW + 6 * HOUR), NOW), 0);
+});
+
+test('Trạng thái tài khoản: sắp hết từ 80%, hết 7 ngày là hết, qua giờ đặt lại thì đổi ngay theo đồng hồ', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview2.mjs');
+  const kind = (limits, now = NOW) => M.statusOf(limits, now).kind;
+  assert.equal(kind([H('', 300, 79.9, NOW + HOUR)]), 'ok');
+  assert.equal(kind([H('', 300, 80, NOW + HOUR)]), 'low');
+  const out = [H('', 300, 0, NOW + HOUR), H('', 10_080, 100, NOW + 47 * HOUR)];
+  assert.deepEqual([M.statusOf(out, NOW).kind, M.statusOf(out, NOW).until], ['out', NOW + 47 * HOUR]);
+  assert.equal(kind(out, NOW + 47 * HOUR), 'renewed');
+  assert.equal(kind([H('', 300, 90, NOW + HOUR), H('', 10_080, 20, NOW + 50 * HOUR)], NOW + HOUR), 'ok');
+  assert.equal(kind([H('', 300, null, null)]), 'none');
+});
+
+test('Thứ tự tài khoản: đang dùng đứng đầu, dùng được, sắp hết, rồi hết theo giờ hồi; Antigravity tách hai nhóm', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview3.mjs');
+  const groups = [
+    G('het-sau', [H('', 10_080, 100, NOW + 90 * HOUR)]),
+    G('sap', [H('', 300, 85, NOW + HOUR)]),
+    G('dung', [H('', 300, 95, NOW + HOUR, NOW - 1_000)]),
+    G('het-truoc', [H('', 10_080, 100, NOW + 40 * HOUR)]),
+    G('duoc', [H('', 300, 10, NOW + HOUR), H('Fable', 10_080, 100, NOW + HOUR)]),
+    G('agy', [H('Gemini', 300, 96, NOW + HOUR), H('Claude & GPT', 300, 0, null)], { agent: 'antigravity', label: 'Antigravity' }),
+    G('', [], { reason: 'không có gì' }),
+  ];
+  const board = boardOf(groups, { overview: { latest: { agent: 'claude', label: 'Claude Code', session: 's', usage: {}, turn: { ts: NOW, model: 'claude-opus-5-6', dir: '' } } } });
+  const { units, silent } = M.accountUnits(board, NOW);
+  assert.deepEqual(units.map((u) => [u.group.id, u.pool]), [['dung', ''], ['agy', 'Claude & GPT'], ['duoc', ''], ['sap', ''], ['agy', 'Gemini'], ['het-truoc', ''], ['het-sau', '']]);
+  assert.equal(units[0].active, true);
+  assert.equal(units.find((u) => u.group.id === 'duoc').status.kind, 'ok');
+  assert.deepEqual(silent.map((g) => g.reason), ['không có gì']);
+});
+
+test('Tên tài khoản: số thứ tự không đổi khi có tài khoản mới, tên đặt tối đa 24 ký tự, dữ liệu lưu hỏng thì bỏ qua', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview4.mjs');
+  const first = M.numbered(M.readBook(null), [G('bbb', []), G('ccc', []), G('default', [])]);
+  const book = M.numbered(first, [G('aaa', []), G('bbb', []), G('ccc', [])]);
+  const name = (id) => M.accountName(G(id, []), book, false);
+  assert.deepEqual([name('bbb'), name('ccc'), name('aaa'), name('default')], ['Claude 1', 'Claude 2', 'Claude 3', 'Claude mặc định']);
+  assert.equal(M.numbered(book, [G('aaa', [])]), book);
+  const named = M.renamed(book, 'claude|bbb', `  ${'x'.repeat(40)}  `);
+  assert.equal(M.accountName(G('bbb', []), named, false), 'x'.repeat(24));
+  assert.equal(M.accountName(G('bbb', []), M.renamed(named, 'claude|bbb', ' '), false), 'Claude 1');
+  assert.deepEqual(M.readBook({ order: { claude: 5 }, names: { a: { b: 1 }, 'claude|bbb': 'y'.repeat(99) } }), { order: {}, names: { 'claude|bbb': 'y'.repeat(24) } });
+});
+
+test('Giám sát mới: chữ lạ bị vô hiệu ở mọi chỗ, một dòng mỗi cửa sổ, không còn nhãn Đo thật', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview5.mjs');
+  const bad = '"><img src=x onerror=1>';
+  const latest = { agent: 'claude', label: bad, session: bad, usage: {}, turn: { ts: NOW - 1_000, model: bad, dir: `C:\\${bad}`, input: 10, cacheRead: 300_000, cacheWrite: 5, output: 7, contextLimit: 1_000_000 } };
+  const board = boardOf(
+    [G(bad, [H('', 300, 81, NOW + 11 * 60_000), H(bad, 10_080, 5, NOW + 50 * HOUR), { ...H('', 10_080, null, null), reason: bad }]), G('b', [H('', 10_080, 100, NOW + 47 * HOUR, NOW - 3 * HOUR)]), G('c', [], { label: bad, reason: bad })],
+    { overview: { latest, active: [{ agent: bad, label: bad, session: bad, dir: bad, model: bad, lastTs: NOW - 120_000 }] } }
+  );
+  const book = { order: {}, names: { [`claude|${bad}`]: '<b>x</b>' } };
+  const view = { board, now: NOW, book, open: new Set([`claude|${bad}|`, 'silent']), speed: null, en: false };
+  const html = M.renderMonitor(view, await uiFormat());
+  assert.equal(/<img|<b>x/.test(html), false);
+  assert.match(html, /&lt;b&gt;x&lt;\/b&gt;/);
+  assert.match(html, /hồi sau 11 phút, đã dùng/);
+  assert.match(html, /Hết, hồi 11:00 01\/01/);
+  assert.match(html, /390,8M/);
+  assert.match(html, /11\.550 \$/);
+  assert.match(html, /1 nguồn chưa có số mới/);
+  assert.equal(/>[^<]*(Đo thật|số ghi lúc)/.test(html), false);
+  assert.equal(/NaN|undefined/.test(html), false);
+  assert.match(M.renderMonitor({ ...view, board: null }, await uiFormat()), /Đang đọc số liệu/);
+  assert.match(M.renderMonitor({ ...view, board: { ...board, lastScan: null } }, await uiFormat()), /Đang đọc số liệu/);
+});
+
+test('Dòng đầu: vừa cập nhật, mấy phút trước, và báo rõ khi quá 2 phút không có số mới', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview6.mjs');
+  const at = (ago, over = {}) => boardOf([], { lastScan: { at: NOW - ago, ms: 1, bytes: 1, files: 1 }, ...over });
+  const text = (b, over = {}) => M.freshness({ board: b, error: '', now: NOW, shownSince: NOW - HOUR, en: false, ...over });
+  assert.deepEqual(text(at(20_000)), { text: 'Vừa cập nhật', late: false });
+  assert.deepEqual(text(at(90_000)), { text: 'Cập nhật 1 phút trước', late: false });
+  assert.equal(text(at(180_000)).late, true);
+  assert.match(text(at(180_000)).text, /Chưa có số mới từ 11:57/);
+  assert.equal(text(at(180_000), { shownSince: NOW - 5_000 }).late, false);
+  assert.match(text(at(180_000, { scanOff: true })).text, /Đã tắt quét/);
+  assert.deepEqual(text(null), { text: 'Đang đọc số liệu', late: false });
+});
+
+test('Bảng số: có phiên chạy trong 10 phút, cache theo ngày, và tài khoản vừa qua giờ đặt lại', async () => {
+  const dir = tempDir();
+  writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'a.jsonl'), [
+    claudeRow('cu', { sessionId: 'ses-cu', timestamp: iso(NOW - 11 * 60_000) }),
+    claudeRow('m1', { sessionId: 'ses-moi', timestamp: iso(NOW - 9 * 60_000) }),
+    claudeRow('m2', { sessionId: 'ses-moi', timestamp: iso(NOW - 2 * 60_000), model: 'claude-haiku-5-5' }),
+  ]);
+  writeReadings(dir, {
+    [`local|claude|${UUID_A}|weekly`]: reading(10_080, 100, NOW - HOUR, NOW - 40 * HOUR),
+    [`local|claude|${UUID_B}|weekly`]: reading(10_080, 100, NOW - 30 * HOUR, NOW - 40 * HOUR),
+  });
+  const mon = await makeMonitor(dir);
+  const before = mon.usage({ range: '7d', agent: '' }, noInput);
+  assert.deepEqual(before.overview.limits.filter((g) => g.agent === 'claude').map((g) => [g.id, g.renewedAt]), [['11111111', NOW - HOUR], ['22222222', null]]);
+  assert.equal(before.lastScan, null);
+  await mon.refresh();
+  const { overview } = mon.usage({ range: '30d', agent: 'codex' }, noInput);
+  assert.deepEqual(overview.active, [{ agent: 'claude', label: 'Claude Code', session: 'ses-moi', dir: 'C:\\Users\\nguoi-dung\\.orca\\bots\\lead', model: 'claude-haiku-5-5', lastTs: NOW - 2 * 60_000 }]);
+  assert.equal(overview.weekCache.length, overview.weekKeys.length);
+  assert.equal(overview.weekCache.at(-1).toFixed(2), '76.34');
+  assert.equal(overview.weekCache[0], null);
+  await mon.dispose();
+});
+
+test('Tự làm mới: có hạn mức ngay khi bật, bảng mở thì quét 15 giây một lần, không quét chồng, bảng đóng thì về nhịp thường', async (t) => {
+  const dir = tempDir();
+  writeReadings(dir, { [`local|claude|${UUID_A}|session`]: reading(300, 40, NOW + HOUR) });
+  let scans = 0;
+  let release = null;
+  const seen = [];
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const mon = await makeMonitor(dir, { sources: [{ id: 'thu', collect: async () => { scans++; if (release === null) await new Promise((r) => (release = r)); return {}; } }] });
+  const pct = () => limitGroups(mon, 'claude')[0].limits[0]?.usedPct;
+  assert.equal(pct(), 40);
+  mon.start((changed) => seen.push(changed));
+  mon.watch();
+  await until(() => scans === 1);
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(scans, 1);
+  release();
+  await until(() => seen.includes(true));
+  mon.watch();
+  t.mock.timers.tick(15_000);
+  await until(() => scans === 2);
+  await settle();
+  seen.length = 0;
+  writeReadings(dir, { [`local|claude|${UUID_A}|session`]: reading(300, 41.5, NOW + HOUR) });
+  t.mock.timers.tick(5_000);
+  await until(() => seen.includes(true));
+  assert.equal(pct(), 41.5);
+  assert.equal(scans, 2);
+  writeReadings(dir, '{"version":1,');
+  t.mock.timers.tick(5_000);
+  await settle();
+  assert.equal(pct(), 41.5);
+  t.mock.timers.tick(5_000);
+  await settle();
+  assert.equal(pct(), undefined);
+  await until(() => scans === 3);
+  t.mock.timers.tick(45_000);
+  await settle();
+  const closed = scans;
+  t.mock.timers.tick(200_000);
+  await settle();
+  assert.ok(scans - closed <= 1);
+  await mon.dispose();
 });

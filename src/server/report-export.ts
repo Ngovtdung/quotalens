@@ -69,7 +69,8 @@ export function buildMarkdownReport(payload: DashboardPayload): string {
 }
 
 export function csvCell(v: unknown): string {
-  const s = v === null || v === undefined ? '' : String(v);
+  const raw = v === null || v === undefined ? '' : String(v);
+  const s = typeof v === 'string' && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }

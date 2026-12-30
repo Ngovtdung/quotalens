@@ -32,6 +32,7 @@ import {
   rangeFilter,
   rangeLabel,
   renderLatestContext,
+  measuresLimit,
   renderLimitGroups,
   renderUsageCards,
   renderUsageStats,
@@ -331,7 +332,7 @@ function renderTopDeck(d: DashboardPayload): string {
   const locale = d.settings.locale;
   const tr = t(locale);
   const apiCount = d.providers.length;
-  const alertCount = d.alerts.length;
+  const alertCount = shownAlerts(d).length;
 
   const latest = state.usage.board?.overview.latest;
   const turnCount = bridge.host === 'orca' && !state.usage.error ? (waitingForUsage() ? 0 : state.usage.board?.totals.turns ?? 0) : d.kpis.totalSteps;
@@ -442,9 +443,15 @@ function renderTopDeck(d: DashboardPayload): string {
 // ---------------------------------------------------------------------------
 // Tab 1: Overview (modeled on context.png + widget-quota.png + widget-bento-metrics.png)
 // ---------------------------------------------------------------------------
+function shownAlerts(d: DashboardPayload): DashboardPayload['alerts'] {
+  const board = bridge.host === 'orca' ? state.usage.board : null;
+  return board && measuresLimit(board, 'antigravity') ? d.alerts.filter((a) => !a.id.startsWith('pool:')) : d.alerts;
+}
+
 function renderAlerts(d: DashboardPayload): string {
-  if (!d.alerts.length) return '';
-  return d.alerts
+  const alerts = shownAlerts(d);
+  if (!alerts.length) return '';
+  return alerts
     .slice(0, 2)
     .map(
       (a) => `
@@ -598,6 +605,7 @@ function renderQuotaCard(d: DashboardPayload): string {
       );
   const hiddenCount = d.quotaPools.length - visiblePools.length;
   const board = bridge.host === 'orca' ? state.usage.board : null;
+  const measured = Boolean(board && measuresLimit(board, 'antigravity'));
   const guessed = locale === 'en' ? 'Estimated' : 'Ước tính';
 
   let prevFamily = '';
@@ -621,7 +629,7 @@ function renderQuotaCard(d: DashboardPayload): string {
             <div class="quota-left">
               <span class="quota-name">${esc(formatPoolTitle(pool, tr))}</span>
               <span class="quota-inline-usage">· ${esc(fmtTokens(pool.tokensUsed))} (${esc(fmtMoney(pool.usedUsd, d))})</span>
-              ${board ? `<span class="badge is-warn">${guessed}</span>` : ''}
+              ${bridge.host === 'orca' ? `<span class="badge is-warn">${guessed}</span>` : ''}
               ${pool.calibrated ? `<span class="badge is-ok">${esc(tr.quotaCalibrated)}</span>` : ''}
             </div>
             <div class="quota-right">
@@ -673,10 +681,10 @@ function renderQuotaCard(d: DashboardPayload): string {
       <div class="quota-legend">
         <div class="quota-legend-items">
           <span class="quota-legend-item"><i class="legend-bar"></i>${esc(tr.quotaLegendUsed)}</span>
-          <span class="quota-legend-item"><i class="legend-tick"></i>${esc(tr.quotaLegendPace)}</span>
+          ${measured ? '' : `<span class="quota-legend-item"><i class="legend-tick"></i>${esc(tr.quotaLegendPace)}</span>`}
         </div>
         ${
-          hiddenCount > 0 || state.showEmptyPools
+          !measured && (hiddenCount > 0 || state.showEmptyPools)
             ? `<button class="link-btn" data-action="toggle-empty-pools">${esc(state.showEmptyPools ? tr.quotaHideEmpty : `${tr.quotaShowEmpty} (+${hiddenCount})`)}</button>`
             : ''
         }

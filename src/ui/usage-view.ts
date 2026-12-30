@@ -167,6 +167,9 @@ export function renderLatestContext(b: UsageBoard, f: UsageFormat): string {
     </section>`;
 }
 
+export const measuresLimit = (b: UsageBoard, agent: string) =>
+  b.overview.limits.some((g) => g.agent === agent && g.limits.some((l) => l.usedPct !== null));
+
 export function renderLimitGroups(
   b: UsageBoard,
   antigravityRows: string,
@@ -175,16 +178,18 @@ export function renderLimitGroups(
 ): string {
   const say = speaker(f);
   const present = new Set(b.agents.map((a) => a.id));
+  const guess = measuresLimit(b, 'antigravity') ? '' : antigravityRows;
+  const guessAt = b.overview.limits.find((g) => g.agent === 'antigravity');
   const shown = b.overview.limits.filter(
-    (g) => present.has(g.agent) || g.limits.length > 0 || (g.agent === 'antigravity' && antigravityRows)
+    (g) => present.has(g.agent) || g.limits.length > 0 || g.account !== '' || (g === guessAt && guess)
   );
   const absent = b.overview.limits.filter((g) => !shown.includes(g));
   return `
     ${shown
       .map((g) => {
         const body =
-          g.agent === 'antigravity' && antigravityRows
-            ? antigravityRows
+          g === guessAt && guess
+            ? guess
             : g.limits.length > 0
               ? g.limits.map((l) => limitRow(l, v, f, b.generatedAt)).join('')
               : `<div class="sys-reason">${badge('unavailable')}<span class="sys-note">${f.esc(g.reason)}</span></div>`;

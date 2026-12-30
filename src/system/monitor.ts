@@ -5,6 +5,7 @@ import { detectStepAnomalies } from '../server/metrics.js';
 import { resolveModelPricing } from '../shared/pricing-catalog.js';
 import type { ProviderPublicConfig, RangeId, UsageStepRecord } from '../shared/types.js';
 import { mergeLimits, tightestLimit } from './limits.js';
+import { ORCA_READINGS, orcaReadings } from './orca-readings.js';
 import type { SystemAgent } from './readers.js';
 import { UsageStore, type ScanResult, type ScanRoots, type UsageRow } from './store.js';
 import type {
@@ -37,7 +38,6 @@ const RANGES: RangeId[] = ['today', '7d', '14d', '30d', 'all'];
 const RANGE_DAYS = { '7d': 7, '14d': 14, '30d': 30 };
 const PENDING = 'Chưa lấy được, chờ duyệt nguồn';
 const NO_LIMIT = 'Nhật ký trên máy không ghi hạn mức';
-const limitGap = (agent: string) => (['claude', 'codex', 'antigravity', 'agy'].includes(agent) ? PENDING : NO_LIMIT);
 const READABLE: SystemAgent[] = ['claude', 'codex', 'antigravity', 'agy', 'gemini', 'opencode'];
 
 const AGENT_LABELS: Record<string, string> = {
@@ -235,6 +235,7 @@ export class SystemMonitor {
   private scanState = { active: false, doneBytes: 0, totalBytes: 0 };
   private scan: ScanResult | null = null;
   private extraLimits = new Map<string, Limit[]>();
+  private limitProblem = '';
   private running: Promise<boolean> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private idleSec = Infinity;
@@ -318,11 +319,12 @@ export class SystemMonitor {
 
   private async doRefresh(): Promise<boolean> {
     const limitsBefore = JSON.stringify([...this.extraLimits]);
-    for (const source of this.options.sources || []) {
+    for (const source of [orcaReadings(this.orcaDir), ...(this.options.sources || [])]) {
       try {
         const got = await source.collect(this.now());
         if (!this.store.isOpen) return false;
         if (got.limits) this.extraLimits.set(source.id, got.limits);
+        if (source.id === ORCA_READINGS) this.limitProblem = got.problem ?? '';
         if (got.launches) this.store.saveLaunches(got.launches);
       } catch {
         this.options.log?.(`system source ${source.id}: lỗi`);
@@ -390,6 +392,7 @@ export class SystemMonitor {
 
   private accountLabel(agent: string, account: string, input: SnapshotInput): string {
     if (agent === 'api') return input.providers.find((p) => p.id === account)?.name || account;
+    if (account === 'default') return 'Hồ sơ mặc định của máy';
     if (account) return `Hồ sơ ${account.slice(0, 8)}`;
     if (agent === 'claude') return `Gộp chung ${dirNames(join(this.orcaDir, 'claude-profiles')).length} hồ sơ Orca và mặc định máy`;
     if (agent === 'codex') return `Gộp chung ${dirNames(join(this.orcaDir, 'codex-accounts')).length} hồ sơ Orca và mặc định máy`;
@@ -397,7 +400,11 @@ export class SystemMonitor {
   }
 
   private limits(input: SnapshotInput): Limit[] {
-    const result: Limit[] = this.store.codexLimits().map((l) => ({
+    const own = [...this.extraLimits.values()].flat();
+    const newest = (list: Array<{ readAt: number }>) => Math.max(0, ...list.map((l) => l.readAt));
+    const logged = this.store.codexLimits();
+    const viaOrca = own.filter((l) => l.source === ORCA_READINGS && l.agent === 'codex');
+    const result: Limit[] = newest(viaOrca) > newest(logged) ? [] : logged.map((l) => ({
       agent: 'codex',
       account: l.account,
       pool: '',
@@ -408,7 +415,7 @@ export class SystemMonitor {
       status: 'measured',
       source: 'codex-log',
     }));
-    for (const own of this.extraLimits.values()) result.push(...own);
+    result.push(...own.filter((l) => result.length === 0 || !viaOrca.includes(l)));
     const today = new Date(this.now());
     for (const p of input.providers) {
       if (!p.enabled || !p.monthlyBudgetUsd) continue;
@@ -440,7 +447,12 @@ export class SystemMonitor {
   }
 
   tightest(input: SnapshotInput): SystemSnapshot['tightest'] {
-    const best = tightestLimit(this.limits(input));
+    const limits = this.limits(input);
+    const active = new Map<string, Limit>();
+    for (const l of limits) {
+      if (l.source === ORCA_READINGS && l.readAt >= (active.get(l.agent)?.readAt ?? 0)) active.set(l.agent, l);
+    }
+    const best = tightestLimit(limits.filter((l) => l.source !== ORCA_READINGS || l.account === active.get(l.agent)?.account));
     if (!best) return null;
     const label = best.agent === 'codex' && !best.account ? LATEST_CODEX : this.accountLabel(best.agent, best.account, input);
     return { ...best, label };
@@ -582,20 +594,41 @@ export class SystemMonitor {
       .slice(0, limit);
   }
 
+  private limitGap(agent: string, limits: Limit[]): string {
+    if (agent === 'agy' && limits.some((l) => l.agent === 'antigravity')) return 'Orca ghi hạn mức chung ở nhóm Antigravity';
+    if (!['claude', 'codex', 'antigravity', 'agy'].includes(agent)) return NO_LIMIT;
+    return this.limitProblem || 'Chưa lấy được: Orca chưa ghi số hạn mức nào';
+  }
+
+  private byAccount(limits: Limit[]): Array<{ account: string; limits: Limit[]; reason: string }> {
+    const newest = (list: Limit[]) => Math.max(...list.map((l) => l.readAt));
+    return [...new Set(limits.map((l) => l.account))]
+      .map((account) => limits.filter((l) => l.account === account).sort((a, b) => a.pool.localeCompare(b.pool) || a.windowMinutes - b.windowMinutes))
+      .sort((a, b) => newest(b) - newest(a))
+      .map((own) => {
+        const over = own.every((l) => l.source === ORCA_READINGS && l.usedPct === null);
+        const last = own.reduce((a, b) => (b.readAt > a.readAt ? b : a));
+        return { account: own[0].account, limits: over ? [] : own, reason: over ? last.reason || '' : '' };
+      });
+  }
+
+  measuresLimit(agent: string): boolean {
+    return (this.extraLimits.get(ORCA_READINGS) || []).some((l) => l.agent === agent && l.usedPct !== null);
+  }
+
   private agentLimits(input: SnapshotInput): AgentLimits[] {
     const limits = this.limits(input);
-    return [...READABLE, 'api'].flatMap((agent): AgentLimits[] => {
+    return [...new Set([...READABLE, 'api', ...limits.map((l) => l.agent)])].flatMap((agent): AgentLimits[] => {
       const own = limits.filter((l) => l.agent === agent);
       const label = agentLabel(agent);
       if (own.length === 0) {
-        return [{ agent, label, account: '', limits: [], reason: agent === 'api' ? 'Chưa đặt ngân sách tháng' : limitGap(agent) }];
+        return [{ agent, label, account: '', limits: [], reason: agent === 'api' ? 'Chưa đặt ngân sách tháng' : this.limitGap(agent, limits) }];
       }
-      return [...new Set(own.map((l) => l.account))].map((account) => ({
+      return this.byAccount(own).map(({ account, ...rest }) => ({
         agent,
         label,
         account: agent === 'codex' && !account ? LATEST_CODEX : this.accountLabel(agent, account, input),
-        limits: own.filter((l) => l.account === account).sort((a, b) => a.windowMinutes - b.windowMinutes),
-        reason: '',
+        ...rest,
       }));
     });
   }
@@ -604,9 +637,9 @@ export class SystemMonitor {
     const keys = new Set([...limits.map((l) => `${l.agent}|${l.account}`), ...usage.keys()]);
     const cards = [...keys].map((key): AccountCard => {
       const [agent, account] = key.split('|');
-      const own = limits
-        .filter((l) => l.agent === agent && l.account === account)
-        .sort((a, b) => a.pool.localeCompare(b.pool) || a.windowMinutes - b.windowMinutes);
+      const [mine] = this.byAccount(limits.filter((l) => l.agent === agent && l.account === account));
+      const own = mine?.limits || [];
+      const split = !mine && limits.some((l) => l.agent === agent && l.account);
       return {
         key,
         agent,
@@ -616,7 +649,7 @@ export class SystemMonitor {
           agent === 'codex' && !account && own.length > 0 ? `Hạn mức là của ${LATEST_CODEX.replace(/^T/, 't')}` : '',
         ].filter(Boolean).join(' · '),
         limits: own,
-        limitReason: own.length > 0 ? '' : agent === 'api' ? 'Chưa đặt ngân sách tháng; số dư xem ở thẻ API' : limitGap(agent),
+        limitReason: own.length > 0 || split ? '' : mine?.reason || (agent === 'api' ? 'Chưa đặt ngân sách tháng; số dư xem ở thẻ API' : this.limitGap(agent, limits)),
         usage: usage.get(key) || null,
       };
     });
@@ -666,9 +699,9 @@ export class SystemMonitor {
     };
     const limitsOf = (id: string): Measure => {
       const own = limits.filter((l) => l.agent === id);
-      if (own.some((l) => l.status === 'measured')) return { status: 'measured', reason: id === 'codex' ? 'Codex ghi trong nhật ký phiên' : '' };
+      if (own.some((l) => l.status === 'measured')) return { status: 'measured', reason: own.some((l) => l.source === ORCA_READINGS) ? 'Orca ghi lại từ nhà cung cấp' : id === 'codex' ? 'Codex ghi trong nhật ký phiên' : '' };
       if (own.some((l) => l.status === 'estimated')) return { status: 'estimated', reason: 'Chi tiêu ước tính so với ngân sách tự đặt' };
-      return { status: 'unavailable', reason: own[0]?.reason || (id === 'api' ? 'Chưa đặt ngân sách tháng' : limitGap(id)) };
+      return { status: 'unavailable', reason: own[0]?.reason || (id === 'api' ? 'Chưa đặt ngân sách tháng' : this.limitGap(id, limits)) };
     };
     return [...new Set([...READABLE, 'api', ...unread, ...counted.keys()])].map((id) => ({
       id,

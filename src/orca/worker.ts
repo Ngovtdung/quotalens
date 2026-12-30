@@ -471,6 +471,15 @@ export async function createOrcaWorkerRuntime(
       systemInput()
     );
   };
+  const tryUsage = (range: unknown, agent: unknown): UsageBoard | null => {
+    if (!system) return null;
+    try {
+      return readUsage(range, agent);
+    } catch (err) {
+      orca.log(`[quota-lens] system usage unreadable: ${err instanceof Error ? err.message : 'lỗi'}`);
+      return null;
+    }
+  };
   let tightestFailed = false;
   const readTightest = (payload?: DashboardPayload): SystemSnapshot['tightest'] => {
     try {
@@ -491,6 +500,7 @@ export async function createOrcaWorkerRuntime(
     const nowMs = nowFn();
     for (const alert of payload.alerts) {
       if (alert.severity !== 'critical') continue;
+      if (alert.id.startsWith('pool:') && system?.measuresLimit('antigravity')) continue;
       const last = lastNotifiedAt.get(alert.id) || 0;
       if (nowMs - last < ALERT_NOTIFY_COOLDOWN_MS) continue;
       lastNotifiedAt.set(alert.id, nowMs);
@@ -917,7 +927,7 @@ export async function createOrcaWorkerRuntime(
       });
       let text = '';
       let filename = `quotalens-${payload.range}`;
-      const board = system ? readUsage(args.range, args.agent) : null;
+      const board = tryUsage(args.range, args.agent);
       if (format === 'markdown') {
         text = board ? usageMarkdown(board, payload) : buildMarkdownReport(payload);
         filename += '.md';
@@ -970,7 +980,8 @@ export async function createOrcaWorkerRuntime(
     orca.commands.register('quotalens.summary', async () => {
       const dashboard = await buildSnapshot();
       await updateStatusBar(dashboard);
-      return system ? usageSummary(readUsage('7d', ''), dashboard) : buildConciseModelSummary(dashboard);
+      const board = tryUsage('7d', '');
+      return board ? usageSummary(board, dashboard) : buildConciseModelSummary(dashboard);
     })
   );
 

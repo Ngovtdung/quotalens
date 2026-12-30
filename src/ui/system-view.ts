@@ -128,6 +128,7 @@ function hero(s: SystemSnapshot, v: SystemViewState, f: SystemViewFormat): strin
         <span class="sys-hero-num">${warn ? icon('alertTriangle', 20) : ''}${l.usedPct}%</span>
         <span class="sys-hero-text">${f.esc(agent)} · ${f.esc([l.pool, windowLabel(l.windowMinutes)].filter(Boolean).join(' · '))}<br/><span class="sys-note">${f.esc(l.label)}${l.resetsAt ? ` · đặt lại ${clock(l.resetsAt)}` : ''}</span></span>
       </div>
+      <div class="sys-note">Mỗi agent chỉ xét hồ sơ có số mới nhất.</div>
     </section>`;
 }
 
@@ -230,7 +231,9 @@ function accountPanel(c: AccountCard, s: SystemSnapshot, v: SystemViewState, f: 
   const agent = s.sources.find((x) => x.id === c.agent)?.label || c.agent;
   const use = c.usage
     ? `${f.tokens(c.usage.tokens)} token · ${c.usage.turns.toLocaleString('vi-VN')} lượt · ${c.agent === 'api' ? '' : 'quy đổi '}${costText(c.usage, f)}`
-    : 'Không có lượt nào trong khoảng này';
+    : c.agent !== 'api' && c.key.split('|')[1]
+      ? ''
+      : 'Không có lượt nào trong khoảng này';
   return `
     <div class="sys-account">
       <div class="quota-head"><span class="quota-name">${f.esc(agent)}</span><span class="quota-right">${use}</span></div>
@@ -238,7 +241,9 @@ function accountPanel(c: AccountCard, s: SystemSnapshot, v: SystemViewState, f: 
       ${
         c.limits.length > 0
           ? c.limits.map((l) => limitRow(l, v, f, s.generatedAt)).join('')
-          : `<div class="sys-reason">${badge('unavailable')}<span class="sys-note">Hạn mức: ${f.esc(c.limitReason)}</span></div>`
+          : c.limitReason
+            ? `<div class="sys-reason">${badge('unavailable')}<span class="sys-note">Hạn mức: ${f.esc(c.limitReason)}</span></div>`
+            : '<div class="sys-note">Hạn mức: xem từng hồ sơ của agent này.</div>'
       }
     </div>`;
 }

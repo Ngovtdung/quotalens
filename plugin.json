@@ -1,7 +1,7 @@
 {
   "name": "quota-lens",
   "displayName": "QuotaLens — Quota & API Monitor",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Safely monitor Antigravity local token/cost usage, rolling quota pace, and attached external AI API quotas, balances, and rate limits (Gemini, OpenRouter, DeepSeek, OpenAI, Anthropic, Groq, Custom).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

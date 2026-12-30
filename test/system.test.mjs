@@ -439,7 +439,7 @@ test('Ảnh chụp: gộp theo từng chiều, thiếu giá thì chi phí để 
   assert.equal(week.tightest, null);
   const src = Object.fromEntries(week.sources.map((s) => [s.id, s]));
   assert.equal(src.claude.usage.status, 'measured');
-  assert.deepEqual(src.claude.limits, { status: 'unavailable', reason: 'Chưa lấy được, chờ duyệt nguồn' });
+  assert.deepEqual(src.claude.limits, { status: 'unavailable', reason: 'Chưa lấy được: không thấy tệp hạn mức của Orca' });
   assert.equal(src.codex.usage.status, 'unavailable');
   assert.match(src.gemini.limits.reason, /không ghi hạn mức/);
   assert.equal(JSON.stringify(week).includes('BI-MAT'), false);
@@ -1027,7 +1027,7 @@ test('Hạn mức theo nhóm: Codex đo thật, Claude ghi lý do và không có
   const by = Object.fromEntries(mon.usage({ range: '7d', agent: '' }, withProxy).overview.limits.map((g) => [g.agent, g]));
   assert.deepEqual([by.codex.limits[0].usedPct, by.codex.limits[0].status], [40, 'measured']);
   assert.deepEqual(by.claude.limits, []);
-  assert.match(by.claude.reason, /chờ duyệt nguồn/);
+  assert.match(by.claude.reason, /không thấy tệp hạn mức/);
   assert.ok(by.antigravity && by.agy && by.gemini && by.opencode);
   await mon.dispose();
 });
@@ -1116,7 +1116,7 @@ test('Giám sát: tốc độ thiếu thì ghi chưa có số, phiên mới nh�
   assert.match(V.renderLatestContext(board, viewFormat), /Codex/);
   const quota = V.renderLimitGroups(board, '<p>VACH-ANTIGRAVITY</p>', { warnPct: 75, criticalPct: 90 }, viewFormat);
   const claude = quota.slice(quota.indexOf('Claude Code'), quota.indexOf('Codex'));
-  assert.match(claude, /chờ duyệt nguồn/);
+  assert.match(claude, /không thấy tệp hạn mức/);
   assert.equal(claude.includes('quota-track'), false);
   assert.match(quota, /VACH-ANTIGRAVITY/);
   assert.match(quota, /Đo thật/);
@@ -1166,4 +1166,140 @@ test('Trần ngữ cảnh: Claude 4.6 trở lên là 1M; số đo vượt trần
   assert.match(html, /chưa rõ trần/);
   assert.equal(/\(\d+\.\d%\)/.test(html), false);
   await mon.dispose();
+});
+
+const UUID_A = '11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const UUID_B = '22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const sec = (ms) => Math.round(ms / 1000);
+const reading = (windowMinutes, pct, resetMs, readMs = NOW - 5 * 60_000) => ({ windowMinutes, points: [[sec(readMs) - 900, 1, null], [sec(readMs), pct, resetMs === null ? null : sec(resetMs)]] });
+const writeReadings = (dir, body) => {
+  mkdirSync(join(dir, 'orca'), { recursive: true });
+  writeFileSync(join(dir, 'orca', 'orca-usage-readings.json'), typeof body === 'string' ? body : JSON.stringify({ version: 1, series: body }));
+};
+const orcaSeries = () => ({
+  [`local|claude|${UUID_A}|session`]: reading(300, 81, NOW + HOUR),
+  [`local|claude|${UUID_A}|weekly`]: reading(10_080, 14, NOW + 100 * HOUR),
+  [`local|claude|${UUID_A}|fableWeekly`]: reading(10_080, 5, NOW + 100 * HOUR),
+  [`local|claude|${UUID_B}|weekly`]: reading(10_080, 100, NOW + 50 * HOUR, NOW - 3 * HOUR),
+  [`local|antigravity|${UUID_A}|gemini-5h`]: reading(300, 74, NOW + HOUR),
+  [`local|antigravity|${UUID_A}|3p-weekly`]: reading(10_080, 0, null),
+});
+const limitGroups = (mon, agent) => mon.usage({ range: '7d', agent: '' }, noInput).overview.limits.filter((g) => g.agent === agent);
+
+test('Hạn mức Orca: mỗi hồ sơ một nhóm, đúng phần trăm, giờ đặt lại và loại cửa sổ', async () => {
+  const V = await load('src/ui/usage-view.ts', 'view6.mjs');
+  const dir = tempDir();
+  wholeMachine(dir);
+  writeReadings(dir, orcaSeries());
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const [a, b] = limitGroups(mon, 'claude');
+  assert.deepEqual([a.account, b.account], ['Hồ sơ 11111111', 'Hồ sơ 22222222']);
+  assert.deepEqual(a.limits.map((l) => [l.pool, l.windowMinutes, l.usedPct, l.resetsAt, l.readAt, l.status]), [
+    ['', 300, 81, NOW + HOUR, NOW - 5 * 60_000, 'measured'],
+    ['', 10_080, 14, NOW + 100 * HOUR, NOW - 5 * 60_000, 'measured'],
+    ['Fable', 10_080, 5, NOW + 100 * HOUR, NOW - 5 * 60_000, 'measured'],
+  ]);
+  assert.deepEqual(limitGroups(mon, 'antigravity')[0].limits.map((l) => [l.pool, l.usedPct]), [['Claude & GPT', 0], ['Gemini', 74]]);
+  assert.match(limitGroups(mon, 'agy')[0].reason, /nhóm Antigravity/);
+  const best = mon.snapshot('7d', noInput).tightest;
+  assert.deepEqual([best.agent, best.usedPct, best.label], ['claude', 81, 'Hồ sơ 11111111']);
+  const v = { warnPct: 75, criticalPct: 90 };
+  const html = V.renderLimitGroups(mon.usage({ range: '7d', agent: '' }, noInput), '<p>VACH-UOC-TINH</p>', v, viewFormat);
+  assert.equal(html.includes('VACH-UOC-TINH'), false);
+  assert.match(html, /81%/);
+  await mon.dispose();
+});
+
+test('Hạn mức Orca: tệp thiếu, hỏng, đổi định dạng hay quá 1 MB thì ghi lý do, phần khác vẫn chạy', async () => {
+  const V = await load('src/ui/usage-view.ts', 'view7.mjs');
+  const cases = [
+    [null, /không thấy/i],
+    ['{"version":1,', /không đọc được/i],
+    [JSON.stringify({ version: 9, series: {} }), /đổi định dạng/i],
+    [JSON.stringify({ version: 1, series: [] }), /đổi định dạng/i],
+    [' '.repeat(1_048_577), /lớn hơn 1 MB/i],
+  ];
+  for (const [body, why] of cases) {
+    const dir = tempDir();
+    wholeMachine(dir);
+    if (body !== null) writeReadings(dir, body);
+    const mon = await makeMonitor(dir);
+    await mon.refresh();
+    const [g] = limitGroups(mon, 'claude');
+    assert.deepEqual(g.limits, []);
+    assert.match(g.reason, /^Chưa lấy được/);
+    assert.match(g.reason, why);
+    const board = mon.usage({ range: '7d', agent: '' }, withProxy);
+    assert.equal(board.totals.turns, 5);
+    assert.match(V.renderLimitGroups(board, '<p>VACH-UOC-TINH</p>', { warnPct: 75, criticalPct: 90 }, viewFormat), /VACH-UOC-TINH/);
+    await mon.dispose();
+  }
+});
+
+test('Hạn mức Orca: số cũ, qua giờ đặt lại, sai kiểu hay giờ đặt lại vô lý thì không hiện phần trăm; quá 100 thì kẹp', async () => {
+  const dir = tempDir();
+  writeReadings(dir, {
+    [`local|claude|${UUID_A}|session`]: reading(300, 40, NOW - HOUR, NOW - 2 * HOUR),
+    [`local|claude|${UUID_A}|weekly`]: reading(10_080, 140, NOW + 100 * HOUR),
+    [`local|claude|${UUID_A}|fableWeekly`]: reading(10_080, 20, NOW + 400 * HOUR),
+    [`local|claude|${UUID_B}|weekly`]: reading(10_080, 30, NOW + 50 * HOUR, NOW - 30 * HOUR),
+    [`local|antigravity|${UUID_A}|gemini-5h`]: { windowMinutes: 300, points: [[sec(NOW), '74', null]] },
+    [`local|antigravity|${UUID_A}|gemini-weekly`]: reading(10_080, -3, NOW + HOUR),
+    [`may-khac|claude|${UUID_A}|weekly`]: reading(10_080, 99, NOW + HOUR),
+    'khoa-la': 5,
+  });
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const [a, b] = limitGroups(mon, 'claude');
+  assert.deepEqual(a.limits.map((l) => [l.pool, l.usedPct]), [['', null], ['', 100], ['Fable', null]]);
+  assert.match(a.limits[0].reason, /qua giờ đặt lại/);
+  assert.match(a.limits[2].reason, /giờ đặt lại/);
+  assert.deepEqual(b.limits, []);
+  assert.match(b.reason, /quá 24 giờ/);
+  assert.deepEqual(limitGroups(mon, 'antigravity')[0].limits.map((l) => l.usedPct), [null, 0]);
+  await mon.dispose();
+});
+
+test('Hạn mức Orca: không lọt email hay trường lạ ra bảng, báo cáo và log', async () => {
+  const dir = tempDir();
+  const logs = [];
+  const secret = 'ai-do@vi-du.test';
+  writeReadings(dir, JSON.stringify({
+    version: 1,
+    email: secret,
+    series: {
+      [`local|claude|${secret}|session`]: { ...reading(300, 50, NOW + HOUR), organizationName: 'TO-CHUC-MAT' },
+      [`local|claude|${UUID_A}|${secret}`]: reading(300, 60, NOW + HOUR),
+      [`local|${secret}|${UUID_A}|session`]: reading(300, 70, NOW + HOUR),
+    },
+  }));
+  const mon = await makeMonitor(dir, { log: (m) => logs.push(m) });
+  await mon.refresh();
+  assert.equal(limitGroups(mon, 'claude').length, 2);
+  const all = JSON.stringify([mon.snapshot('7d', noInput), mon.usage({ range: '7d', agent: '' }, noInput), logs]);
+  assert.equal(/ai-do|vi-du|TO-CHUC-MAT/.test(all), false);
+  await mon.dispose();
+});
+
+test('CSV: tên model bắt đầu bằng dấu công thức thì thêm dấu nháy, số giữ nguyên', async () => {
+  const R = await load('src/server/report-export.ts', 'csv.mjs');
+  assert.deepEqual(['=1+1', '+a', '-a', '@a', '\ta', '=a,b', 'gpt-5', -5, null].map(R.csvCell), ["'=1+1", "'+a", "'-a", "'@a", "'\ta", '"\'=a,b"', 'gpt-5', '-5', '']);
+});
+
+test('Worker: đọc số toàn máy lỗi thì báo cáo xuất và tóm tắt quay về bản cũ', async () => {
+  const W = await load('src/orca/worker.ts', 'worker9.mjs');
+  const dir = tempDir();
+  const mock = mockOrca();
+  const run = new Map();
+  mock.api.commands.register = (id, fn) => (run.set(id, fn), { dispose() {} });
+  const rt = await W.createOrcaWorkerRuntime(mock.api, { dataDir: join(dir, 'data'), geminiDir: join(dir, 'g'), nowFn: () => NOW, system: { home: join(dir, 'home'), orcaDir: join(dir, 'orca') } });
+  rt.system.usage = () => {
+    throw new Error('SQLITE_CORRUPT');
+  };
+  const json = JSON.parse((await mock.handlers.get('ql_export_report')({ format: 'json', range: '7d' })).text);
+  assert.ok(json.kpis);
+  assert.equal(typeof (await run.get('quotalens.summary')()), 'string');
+  assert.ok(mock.logs.some((l) => /SQLITE_CORRUPT/.test(l)));
+  await rt.dispose();
 });

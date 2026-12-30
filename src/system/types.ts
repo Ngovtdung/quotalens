@@ -21,7 +21,7 @@ export interface Limit {
 
 export interface ExtraSource {
   id: string;
-  collect(nowMs: number): Promise<{ limits?: Limit[]; launches?: LaunchData }>;
+  collect(nowMs: number): Promise<{ limits?: Limit[]; launches?: LaunchData; problem?: string }>;
 }
 
 export interface UsageTotals {

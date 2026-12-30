@@ -1,3 +1,4 @@
+import type { AnomalyCode, RangeId } from '../shared/types.js';
 import type { SystemAgent } from './readers.js';
 import type { LaunchData } from './store.js';
 
@@ -31,6 +32,7 @@ export interface UsageTotals {
   output: number;
   tokens: number;
   costUsd: number | null;
+  savedUsd: number | null;
   unpricedTurns: number;
   lastTs: number;
 }
@@ -86,4 +88,72 @@ export interface SystemSnapshot {
   accounts: AccountCard[];
   tightest: (Limit & { label: string }) | null;
   sources: SourceRow[];
+}
+
+export interface TurnRow {
+  id: string;
+  agent: string;
+  ts: number;
+  session: string;
+  dir: string;
+  model: string;
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+  tokens: number;
+  costUsd: number | null;
+  savedUsd: number | null;
+  contextLimit: number | null;
+  flags: AnomalyCode[];
+}
+
+export interface UsageCell {
+  key: string;
+  agent: string;
+  turns: number;
+  tokens: number;
+  costUsd: number | null;
+  unpricedTurns: number;
+}
+
+export interface LatestSession {
+  agent: string;
+  label: string;
+  session: string;
+  usage: UsageTotals;
+  turn: TurnRow;
+}
+
+export interface AgentLimits {
+  agent: string;
+  label: string;
+  account: string;
+  limits: Limit[];
+  reason: string;
+}
+
+export interface UsageBoard {
+  generatedAt: number;
+  range: RangeId;
+  agent: string;
+  agents: Array<{ id: string; label: string }>;
+  totals: UsageTotals;
+  keys: string[];
+  series: UsageCell[];
+  heat: { days: string[]; cells: UsageCell[] };
+  models: GroupRow[];
+  sessions: GroupRow[];
+  hidden: { models: number; sessions: number };
+  turns: TurnRow[];
+  overview: {
+    today: UsageTotals;
+    week: UsageTotals;
+    weekKeys: string[];
+    weekSeries: UsageCell[];
+    latest: LatestSession | null;
+    limits: AgentLimits[];
+  };
+  scanning: SystemSnapshot['scanning'];
+  lastScan: ScanSummary | null;
 }

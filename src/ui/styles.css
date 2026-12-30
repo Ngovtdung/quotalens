@@ -2239,3 +2239,57 @@ textarea {
     display: none;
   }
 }
+
+.bento-value.is-missing {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.bento-sub.is-wrap {
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.sys-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sys-filter .ql-select {
+  width: auto;
+}
+
+.sys-export {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.hm-calendar {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.hm-name {
+  font-size: 10.5px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.hm-day {
+  padding: 6px 0;
+  border-radius: 4px;
+  font-size: 11px;
+  text-align: center;
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+}
+
+.hm-day.lv-1 { background: color-mix(in srgb, var(--accent-primary) 26%, var(--surface-muted)); color: var(--text-primary); }
+.hm-day.lv-2 { background: color-mix(in srgb, var(--accent-primary) 48%, var(--surface-muted)); color: var(--text-primary); }
+.hm-day.lv-3 { background: color-mix(in srgb, var(--accent-primary) 72%, var(--surface-muted)); color: var(--text-primary); }
+.hm-day.lv-4 { background: color-mix(in srgb, var(--accent-primary) 95%, var(--surface-muted)); color: #000000; }
+.sys-day:nth-child(n+15):last-child .sys-tick { display: flex; justify-content: flex-end; }

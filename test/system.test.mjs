@@ -902,3 +902,268 @@ test('Màn hình ghi số lượt chưa có giá ở từng dòng và hạn mứ
   assert.match(html, /\$[\d.]+, thiếu 1 lượt chưa có giá/);
   await mon.dispose();
 });
+
+const RANGES = ['today', '7d', '14d', '30d', 'all'];
+const pick = (u) => ({ turns: u.turns, tokens: u.tokens, costUsd: u.costUsd === null ? null : +u.costUsd.toFixed(4) });
+const sumOf = (rows) =>
+  pick(
+    rows.reduce(
+      (a, r) => ({ turns: a.turns + r.turns, tokens: a.tokens + r.tokens, costUsd: r.costUsd === null ? a.costUsd : (a.costUsd ?? 0) + r.costUsd }),
+      { turns: 0, tokens: 0, costUsd: null }
+    )
+  );
+const proxyStep = (over = {}) => ({
+  id: 'px-1', source: 'proxy', client: 'A', sessionId: 'px', providerId: 'pa', createdAtMs: NOW - 2 * HOUR, createdAt: iso(NOW - 2 * HOUR), modelId: 'claude-opus-5-6',
+  inputTokens: 500, cacheReadTokens: 0, outputTokens: 77, totalTokens: 577, costUsd: 0.01, cacheSavingsUsd: 0, ...over,
+});
+
+function wholeMachine(dir) {
+  const DAY = 24 * HOUR;
+  writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'ses-1.jsonl'), [
+    claudeRow('m1'),
+    claudeRow('m2', { timestamp: iso(NOW - 3 * DAY), sessionId: 'ses-2' }),
+    claudeRow('m3', { timestamp: iso(NOW - 10 * DAY), sessionId: 'ses-3' }),
+    claudeRow('m4', { timestamp: iso(NOW - 20 * DAY), sessionId: 'ses-4', model: 'model-la' }),
+    claudeRow('m5', { timestamp: iso(NOW - 30.6 * DAY), sessionId: 'ses-5' }),
+  ]);
+  const home = join(dir, 'home', '.codex', 'sessions');
+  writeLines(join(home, 'a.jsonl'), [
+    codexMeta('cx-1'),
+    codexTurn('gpt-6.3-astra'),
+    codexCount(codexTotal(100, 40, 10), codexTotal(100, 40, 10), { primary: { used_percent: 40, window_minutes: 300, resets_at: NOW / 1000 + 3600 } }, NOW - 10 * 60_000),
+  ]);
+  writeLines(join(dir, 'home', '.gemini', 'antigravity', 'brain', 'conv-1', '.system_generated', 'logs', 'transcript.jsonl'), [
+    { step_index: 1, type: 'PLANNER_RESPONSE', created_at: iso(NOW - 5 * DAY), model: 'gemini-4-neon-high', input_tokens: 100, cache_read_tokens: 20, output_tokens: 5 },
+  ]);
+}
+const withProxy = { providers: [{ id: 'pa', name: 'Khoá A' }], proxySteps: [proxyStep()] };
+
+test('Khớp nhau: cùng khoảng thời gian thì token, lượt và chi phí ở mọi tab bằng nhau', async () => {
+  const dir = tempDir();
+  wholeMachine(dir);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const turns = {};
+  for (const range of RANGES) {
+    const board = mon.usage({ range, agent: '' }, withProxy);
+    turns[range] = board.totals.turns;
+    const want = pick(board.totals);
+    assert.deepEqual(sumOf(board.series), want, `${range}: biểu đồ`);
+    assert.deepEqual(sumOf(board.models), want, `${range}: model`);
+    assert.deepEqual(sumOf(board.sessions), want, `${range}: phiên`);
+    assert.deepEqual(sumOf(board.turns.map((t) => ({ ...t, turns: 1 }))), want, `${range}: từng lượt`);
+    if (['today', '7d', '30d'].includes(range)) {
+      const snap = mon.snapshot(range, withProxy);
+      assert.deepEqual(pick(snap.totals), want, `${range}: toàn máy`);
+      assert.deepEqual(sumOf(snap.groups.agent), want, `${range}: chia theo agent`);
+    }
+    const parts = board.agents.map((a) => mon.usage({ range, agent: a.id }, withProxy).totals);
+    assert.deepEqual(sumOf(parts), want, `${range}: cộng các agent`);
+    assert.deepEqual(pick(board.overview.today), pick(mon.usage({ range: 'today', agent: '' }, withProxy).totals));
+    assert.deepEqual(pick(board.overview.week), pick(mon.usage({ range: '7d', agent: '' }, withProxy).totals));
+  }
+  assert.deepEqual(turns, { today: 3, '7d': 5, '14d': 6, '30d': 7, all: 8 });
+  const all = mon.usage({ range: 'all', agent: '' }, withProxy);
+  assert.deepEqual(sumOf(all.heat.cells), pick(all.totals));
+  assert.equal(all.heat.days.length, 32);
+  await mon.dispose();
+});
+
+test('Biểu đồ hôm nay chia theo giờ, các khoảng khác có đủ ngày kể cả ngày không dùng', async () => {
+  const dir = tempDir();
+  wholeMachine(dir);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const today = mon.usage({ range: 'today', agent: '' }, withProxy);
+  assert.equal(today.keys.length, 13);
+  assert.deepEqual(today.series.map((s) => [s.key.slice(11), s.agent]).sort(), [['10:00', 'api'], ['11:00', 'claude'], ['11:00', 'codex']]);
+  const month = mon.usage({ range: '30d', agent: '' }, withProxy);
+  assert.equal(month.keys.length, 31);
+  assert.ok(month.series.every((s) => month.keys.includes(s.key)));
+  await mon.dispose();
+});
+
+test('Phiên mới nhất là của cả máy, ghi rõ agent, kèm lượt cuối; lọc agent không đổi tab Giám sát', async () => {
+  const dir = tempDir();
+  wholeMachine(dir);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const board = mon.usage({ range: '7d', agent: 'antigravity' }, withProxy);
+  assert.equal(board.totals.turns, 1);
+  assert.deepEqual(board.models.map((m) => m.key), ['gemini-4-neon-high']);
+  assert.deepEqual([...new Set(board.turns.map((t) => t.agent))], ['antigravity']);
+  assert.equal(sumOf(board.heat.cells).turns, 1);
+  const { latest } = board.overview;
+  assert.deepEqual([latest.agent, latest.label, latest.session, latest.turn.model], ['codex', 'Codex', 'cx-1', 'gpt-6.3-astra']);
+  assert.deepEqual([latest.turn.input, latest.turn.cacheRead, latest.turn.output, latest.usage.turns], [60, 40, 10, 1]);
+  assert.equal(board.overview.today.turns, 3);
+  const early = mon.usage({ range: '7d', agent: '' }, { ...withProxy, proxySteps: [proxyStep({ createdAtMs: NOW - 60_000 })] });
+  assert.deepEqual([early.overview.latest.agent, early.overview.latest.label], ['api', 'API gắn khoá']);
+  await mon.dispose();
+});
+
+test('Danh sách lượt: mới nhất trước, có trần, gắn cờ theo số đo được, không lộ nội dung', async () => {
+  const dir = tempDir();
+  writeLines(
+    join(dir, 'home', '.claude', 'projects', 'p', 'a.jsonl'),
+    Array.from({ length: 200 }, (_, i) => claudeRow(`m${i}`, { timestamp: iso(NOW - HOUR - i * 1000), usage: i === 0 ? { input_tokens: 990_000, cache_read_input_tokens: 0 } : {} }))
+  );
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const board = mon.usage({ range: 'today', agent: '' }, noInput);
+  assert.equal(board.turns.length, 150);
+  assert.equal(board.totals.turns, 200);
+  assert.ok(board.turns.every((t, i) => i === 0 || t.ts <= board.turns[i - 1].ts));
+  assert.deepEqual(board.turns[0].flags, ['LOW_CACHE', 'HIGH_CONTEXT', 'HIGH_COST']);
+  assert.equal(JSON.stringify(board).includes('BI-MAT'), false);
+  await mon.dispose();
+});
+
+test('Hạn mức theo nhóm: Codex đo thật, Claude ghi lý do và không có phần trăm', async () => {
+  const dir = tempDir();
+  wholeMachine(dir);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const by = Object.fromEntries(mon.usage({ range: '7d', agent: '' }, withProxy).overview.limits.map((g) => [g.agent, g]));
+  assert.deepEqual([by.codex.limits[0].usedPct, by.codex.limits[0].status], [40, 'measured']);
+  assert.deepEqual(by.claude.limits, []);
+  assert.match(by.claude.reason, /chờ duyệt nguồn/);
+  assert.ok(by.antigravity && by.agy && by.gemini && by.opencode);
+  await mon.dispose();
+});
+
+test('Dừng worker: đóng chỉ mục lỗi thì proxy vẫn phải dừng', async () => {
+  const W = await load('src/orca/worker.ts', 'worker6.mjs');
+  const dir = tempDir();
+  const mock = mockOrca();
+  const rt = await W.createOrcaWorkerRuntime(mock.api, { dataDir: join(dir, 'data'), geminiDir: join(dir, 'g'), nowFn: () => NOW, system: { home: join(dir, 'home'), orcaDir: join(dir, 'orca') } });
+  let stopped = 0;
+  const stop = rt.proxy.stop.bind(rt.proxy);
+  rt.proxy.stop = async () => (stopped++, stop());
+  const close = rt.system.store.close.bind(rt.system.store);
+  rt.system.store.close = () => {
+    close();
+    throw new Error('SQLITE_BUSY');
+  };
+  await rt.dispose();
+  assert.equal(stopped, 1);
+  assert.ok(mock.logs.some((l) => /SQLITE_BUSY/.test(l)));
+});
+
+test('Ngân sách API: có lượt proxy nhưng model chưa có giá thì không hiện 0%', async () => {
+  const W = await load('src/orca/worker.ts', 'worker7.mjs');
+  const dir = tempDir();
+  const mon = await makeMonitor(dir);
+  const key = (over) => ({ id: 'pa', name: 'Khoá A', enabled: true, monthlyBudgetUsd: 10, sync: {}, proxyStats: { requestsToday: 3, costTodayUsd: 0, costMonthUsd: 0, unpricedMonth: 3, ...over } });
+  const read = (p) => mon.snapshot('today', { ...noInput, providers: [p], proxyRunning: true }).accounts.find((a) => a.agent === 'api').limits[0];
+  assert.deepEqual([read(key()).usedPct, read(key()).status], [null, 'unavailable']);
+  assert.match(read(key()).reason, /3 lượt.*chưa có giá/);
+  assert.equal(read(key({ costMonthUsd: 4 })).usedPct, 40);
+  assert.match(read(key({ costMonthUsd: 4 })).reason, /3 lượt.*chưa có giá/);
+  await mon.dispose();
+  const mock = mockOrca();
+  const rt = await W.createOrcaWorkerRuntime(mock.api, { dataDir: join(dir, 'w'), geminiDir: join(dir, 'g'), nowFn: () => NOW });
+  const { id } = rt.vault.upsertProvider({ name: 'Khoá A', kind: 'custom', baseUrl: 'https://example.com/v1', apiKey: 'khoa-thu', monthlyBudgetUsd: 10 });
+  rt.vault.appendProxyStep(proxyStep({ providerId: id, modelId: 'model-la', costUsd: null }));
+  assert.equal(rt.vault.toPublicConfigs(1, NOW)[0].proxyStats.unpricedMonth, 1);
+  assert.equal(/0%/.test((await rt.updateStatusBar()).text), false);
+  await rt.dispose();
+});
+
+test('Worker: bảng số và báo cáo xuất ra dùng số toàn máy; nhịp nền không tính bảng số', async (t) => {
+  const W = await load('src/orca/worker.ts', 'worker8.mjs');
+  const dir = tempDir();
+  wholeMachine(dir);
+  const mock = mockOrca();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const rt = await W.createOrcaWorkerRuntime(mock.api, { dataDir: join(dir, 'data'), geminiDir: join(dir, 'g'), nowFn: () => NOW, system: { home: join(dir, 'home'), orcaDir: join(dir, 'orca') } });
+  let built = 0;
+  const usage = rt.system.usage.bind(rt.system);
+  rt.system.usage = (...a) => (built++, usage(...a));
+  t.mock.timers.tick(60_000);
+  await until(() => rt.system.snapshot('today', noInput).lastScan);
+  await settle();
+  t.mock.timers.tick(600_000);
+  await settle();
+  assert.equal(built, 0);
+  const { usage: board } = await mock.handlers.get('ql_get_usage')({ range: '7d', agent: '' });
+  assert.equal(board.totals.turns, 4);
+  assert.equal((await mock.handlers.get('ql_get_usage')({ range: 'la', agent: 5 })).usage.range, '7d');
+  const out = async (format) => (await mock.handlers.get('ql_export_report')({ format, range: '7d' })).text;
+  assert.match(await out('markdown'), /Claude Code/);
+  assert.match(await out('markdown'), /\| 4 \|/);
+  assert.equal((await out('csv')).trim().split('\n').length, 5);
+  const json = JSON.parse(await out('json'));
+  assert.equal(json.usage.totals.turns, 4);
+  assert.equal(json.kpis, undefined);
+  await rt.dispose();
+});
+
+const viewFormat = { esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'), tokens: String, money: (n) => (n === null ? '—' : `$${n}`), en: false };
+
+test('Giám sát: tốc độ thiếu thì ghi chưa có số, phiên mới nhất ghi agent, Claude không vẽ vạch 0%', async () => {
+  const V = await load('src/ui/usage-view.ts', 'view3.mjs');
+  const dir = tempDir();
+  wholeMachine(dir);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const board = mon.usage({ range: '7d', agent: '' }, withProxy);
+  const cards = V.renderUsageCards(board, { meanTps: null, points: [], range: '7 ngày' }, viewFormat);
+  assert.match(cards, /chưa có số/);
+  assert.match(cards, /Codex/);
+  assert.ok(cards.includes(`$${board.overview.today.costUsd}`));
+  assert.match(V.renderUsageCards(board, { meanTps: 104.5, points: [1, 2], range: '7 ngày' }, viewFormat), /chỉ Antigravity/i);
+  assert.match(V.renderLatestContext(board, viewFormat), /Codex/);
+  const quota = V.renderLimitGroups(board, '<p>VACH-ANTIGRAVITY</p>', { warnPct: 75, criticalPct: 90 }, viewFormat);
+  const claude = quota.slice(quota.indexOf('Claude Code'), quota.indexOf('Codex'));
+  assert.match(claude, /chờ duyệt nguồn/);
+  assert.equal(claude.includes('quota-track'), false);
+  assert.match(quota, /VACH-ANTIGRAVITY/);
+  assert.match(quota, /Đo thật/);
+  await mon.dispose();
+});
+
+test('Thống kê và Chi tiết: có bộ lọc agent, thiếu giá thì ghi rõ, chữ lạ bị vô hiệu', async () => {
+  const V = await load('src/ui/usage-view.ts', 'view4.mjs');
+  const dir = tempDir();
+  wholeMachine(dir);
+  writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'xau.jsonl'), [claudeRow('x1', { sessionId: 'xau', cwd: 'C:\\<img src=x>', model: '<b>la</b>' })]);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const board = mon.usage({ range: '30d', agent: '' }, withProxy);
+  const state = { metric: 'cost', view: 'curve', rank: 'models', sort: 'cost', extraRank: '', extraRankLabel: '' };
+  for (const over of [{}, { metric: 'tokens' }, { view: 'heatmap' }, { rank: 'sessions', sort: 'steps' }]) {
+    const html = V.renderUsageStats(board, { ...state, ...over }, viewFormat);
+    assert.match(html, /id="ql-agent-filter"/);
+    assert.match(html, /Tất cả agent/);
+    assert.match(html, /chưa có giá/);
+    assert.match(html, /không bị trừ số tiền này/);
+    assert.equal(/<img|<b>la/.test(html), false);
+    assert.equal(/NaN|undefined/.test(html), false);
+  }
+  const list = V.renderUsageTurns(board, { search: 'codex', flag: 'ALL', expanded: null, timing: new Map() }, viewFormat);
+  assert.equal((list.match(/class="step-row"/g) || []).length, 1);
+  assert.match(list, /chưa có số/);
+  await mon.dispose();
+});
+
+test('Trần ngữ cảnh: Claude 4.6 trở lên là 1M; số đo vượt trần trong bảng thì ghi chưa rõ trần, không vẽ quá 100%', async () => {
+  const V = await load('src/ui/usage-view.ts', 'view5.mjs');
+  const dir = tempDir();
+  const usage = { input_tokens: 9_800, cache_read_input_tokens: 300_000 };
+  writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'a.jsonl'), [
+    claudeRow('moi', { model: 'claude-opus-5-6', timestamp: iso(NOW - 2 * HOUR), usage }),
+    claudeRow('cu', { model: 'claude-haiku-4-5', timestamp: iso(NOW - HOUR), usage }),
+  ]);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const board = mon.usage({ range: 'today', agent: '' }, noInput);
+  assert.deepEqual(board.turns.map((t) => [t.model, t.contextLimit, t.flags.includes('HIGH_CONTEXT')]), [
+    ['claude-haiku-4-5', null, false],
+    ['claude-opus-5-6', 1_000_000, false],
+  ]);
+  const html = V.renderLatestContext(board, viewFormat);
+  assert.match(html, /chưa rõ trần/);
+  assert.equal(/\(\d+\.\d%\)/.test(html), false);
+  await mon.dispose();
+});

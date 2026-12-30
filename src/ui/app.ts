@@ -25,8 +25,20 @@ import {
   type I18nDict,
 } from './i18n.js';
 import { icon, providerMonogram } from './icons.js';
-import type { GroupDim, SystemRange, SystemSnapshot } from '../system/types.js';
+import type { GroupDim, SystemRange, SystemSnapshot, UsageBoard } from '../system/types.js';
 import { renderSystemTab } from './system-view.js';
+import {
+  agentFilter,
+  rangeFilter,
+  rangeLabel,
+  renderLatestContext,
+  renderLimitGroups,
+  renderUsageCards,
+  renderUsageStats,
+  renderUsageTurns,
+  usageScanNote,
+  type UsageFormat,
+} from './usage-view.js';
 
 type UiTabId = TabId | 'settings' | 'system';
 type RankTabId = 'models' | 'sessions' | 'orca';
@@ -54,6 +66,7 @@ interface AppState {
   canSaveFile: boolean;
   initialTabResolved: boolean;
   system: { snapshot: SystemSnapshot | null; error: string; range: SystemRange; dim: GroupDim };
+  usage: { board: UsageBoard | null; error: string; agent: string };
   modal:
     | null
     | { type: 'calibrate'; pool: QuotaPoolStatus }
@@ -82,6 +95,7 @@ const state: AppState = {
   canSaveFile: false,
   initialTabResolved: false,
   system: { snapshot: null, error: '', range: 'today', dim: 'agent' },
+  usage: { board: null, error: '', agent: '' },
   modal: null,
 };
 
@@ -225,6 +239,7 @@ async function callServer(
     if (sc?.dashboard) {
       state.dashboard = sc.dashboard as DashboardPayload;
       document.documentElement.lang = state.dashboard.settings.locale;
+      if (name !== 'ql_get_dashboard') void refreshSystem();
     }
     return sc;
   } catch (err) {
@@ -235,13 +250,29 @@ async function callServer(
 
 let systemTimer = 0;
 let systemRequest = 0;
+let systemStale = false;
 
 async function refreshSystem(): Promise<void> {
   if (bridge.host !== 'orca') return;
   window.clearTimeout(systemTimer);
+  if (document.visibilityState === 'hidden') {
+    systemStale = true;
+    return;
+  }
+  systemStale = false;
   const request = ++systemRequest;
-  const res = await bridge.callTool('ql_get_system', { range: state.system.range });
+  const [res, use] = await Promise.all([
+    bridge.callTool('ql_get_system', { range: state.system.range }),
+    bridge.callTool('ql_get_usage', { range: state.range, agent: state.usage.agent }),
+  ]);
   if (request !== systemRequest) return;
+  const board = use.structuredContent?.usage as UsageBoard | undefined;
+  if (!use.isError && board) {
+    state.usage.board = board;
+    state.usage.error = '';
+  } else {
+    state.usage.error = use.content?.find((c) => c.type === 'text')?.text || 'không rõ lý do';
+  }
   const snapshot = res.structuredContent?.system as SystemSnapshot | undefined;
   if (!res.isError && snapshot) {
     state.system.snapshot = snapshot;
@@ -249,9 +280,37 @@ async function refreshSystem(): Promise<void> {
   } else {
     state.system.error = res.content?.find((c) => c.type === 'text')?.text || 'không rõ lý do';
   }
-  if (snapshot?.scanning.active) systemTimer = window.setTimeout(() => void refreshSystem(), 3000);
-  if (state.activeTab === 'system' && !state.modal && !state.busy) render();
+  if (snapshot?.scanning.active || board?.scanning.active) systemTimer = window.setTimeout(() => void refreshSystem(), 3000);
+  const typing = document.activeElement?.id === 'ql-step-search';
+  if (!['apis', 'settings'].includes(state.activeTab) && !state.modal && !state.busy && !typing) render();
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (systemStale && document.visibilityState === 'visible') void refreshSystem();
+});
+
+function usageFormat(): UsageFormat {
+  return { esc, tokens: fmtTokens, money: fmtMoney, en: getLocale() === 'en' };
+}
+
+function usageProblem(): string {
+  if (bridge.host !== 'orca') return '';
+  const en = getLocale() === 'en';
+  if (state.usage.error && state.usage.board) {
+    return `<div class="sys-note">${en ? 'Last refresh failed' : 'Lần tải gần nhất bị lỗi'} (${esc(state.usage.error)}), ${en ? 'showing older figures' : 'đang hiện số cũ hơn'}.</div>`;
+  }
+  if (!state.usage.error) return '';
+  return `<div class="alert-strip is-warning"><span class="alert-strip-title">${en ? 'No machine-wide figures' : 'Không lấy được số toàn máy'}: ${esc(state.usage.error)}. ${en ? 'Figures below cover Antigravity and proxied API only.' : 'Số bên dưới chỉ gồm Antigravity và API qua proxy.'}</span></div>`;
+}
+
+function waitingForUsage(): boolean {
+  if (bridge.host !== 'orca' || state.usage.error) return false;
+  const b = state.usage.board;
+  return !b || b.range !== state.range || b.agent !== state.usage.agent;
+}
+
+const waitingNote = () =>
+  `<div class="view-stack"><section class="panel"><div class="sys-note" role="status">${getLocale() === 'en' ? 'Loading machine-wide figures…' : 'Đang lấy số liệu toàn máy…'}</div></section></div>`;
 
 async function refreshDashboard(): Promise<void> {
   state.busy = true;
@@ -274,7 +333,13 @@ function renderTopDeck(d: DashboardPayload): string {
   const apiCount = d.providers.length;
   const alertCount = d.alerts.length;
 
-  const sessionHeadline = d.latestSession
+  const latest = state.usage.board?.overview.latest;
+  const turnCount = bridge.host === 'orca' && !state.usage.error ? (waitingForUsage() ? 0 : state.usage.board?.totals.turns ?? 0) : d.kpis.totalSteps;
+  const sessionHeadline = latest
+    ? `${tr.latestPrefix}: ${latest.label} (${latest.session.slice(0, 8)})`
+    : waitingForUsage()
+    ? 'QuotaLens'
+    : d.latestSession
     ? `${tr.latestPrefix} (${d.latestSession.title})`
     : bridge.host === 'orca'
       ? `QuotaLens · ${apiCount} ${tr.apiStatusLabel}`
@@ -300,7 +365,7 @@ function renderTopDeck(d: DashboardPayload): string {
       id: 'steps',
       label: tr.tabSteps,
       iconName: 'list',
-      badge: d.kpis.totalSteps > 0 ? String(d.kpis.totalSteps) : undefined,
+      badge: turnCount > 0 ? (bridge.host === 'orca' ? fmtTokens(turnCount) : String(turnCount)) : undefined,
     },
     { id: 'settings', label: tr.tabSettings, iconName: 'sliders' },
   ];
@@ -388,6 +453,7 @@ function renderAlerts(d: DashboardPayload): string {
           ${icon('alertTriangle', 13)}
           <span class="alert-strip-title">${esc(a.title)}</span>
           <span class="alert-strip-detail">${esc(a.detail)}</span>
+          ${bridge.host === 'orca' && a.id.startsWith('pool:') ? `<span class="badge is-warn">${d.settings.locale === 'en' ? 'Estimated' : 'Ước tính'}</span>` : ''}
         </div>
         <span class="badge is-${a.severity === 'critical' ? 'danger' : 'warn'}">${esc(a.source)}</span>
       </div>
@@ -531,6 +597,8 @@ function renderQuotaCard(d: DashboardPayload): string {
         (p) => p.family === 'Gemini' || p.usedPct > 0 || p.stepCount > 0 || p.calibrated
       );
   const hiddenCount = d.quotaPools.length - visiblePools.length;
+  const board = bridge.host === 'orca' ? state.usage.board : null;
+  const guessed = locale === 'en' ? 'Estimated' : 'Ước tính';
 
   let prevFamily = '';
   const poolRowsHtml = visiblePools
@@ -553,6 +621,7 @@ function renderQuotaCard(d: DashboardPayload): string {
             <div class="quota-left">
               <span class="quota-name">${esc(formatPoolTitle(pool, tr))}</span>
               <span class="quota-inline-usage">· ${esc(fmtTokens(pool.tokensUsed))} (${esc(fmtMoney(pool.usedUsd, d))})</span>
+              ${board ? `<span class="badge is-warn">${guessed}</span>` : ''}
               ${pool.calibrated ? `<span class="badge is-ok">${esc(tr.quotaCalibrated)}</span>` : ''}
             </div>
             <div class="quota-right">
@@ -584,13 +653,21 @@ function renderQuotaCard(d: DashboardPayload): string {
           <span>${esc(tr.quotaTitle)}</span>
           <span title="${esc(tr.quotaPaceHint)}" style="color:var(--text-muted);display:inline-flex;cursor:help">${icon('helpCircle', 12)}</span>
         </div>
-        <span class="panel-meta">${esc(presetObj?.label || d.settings.planPreset)}</span>
+        <span class="panel-meta">${board ? '' : esc(presetObj?.label || d.settings.planPreset)}</span>
       </div>
 
       ${
-        visiblePools.length > 0
-          ? poolRowsHtml
-          : `<div class="empty-inline">${esc(tr.quotaEmpty)}</div>`
+        board
+          ? renderLimitGroups(
+              board,
+              poolRowsHtml &&
+                `<div class="sys-note">${locale === 'en' ? 'Computed from a guessed ceiling for plan' : 'Tính từ mức trần đoán trước của gói'} ${esc(presetObj?.label || d.settings.planPreset)}</div>${poolRowsHtml}`,
+              { warnPct: d.settings.alertWarnPct, criticalPct: d.settings.alertCriticalPct },
+              usageFormat()
+            )
+          : visiblePools.length > 0
+            ? poolRowsHtml
+            : `<div class="empty-inline">${esc(tr.quotaEmpty)}</div>`
       }
 
       <div class="quota-legend">
@@ -606,6 +683,15 @@ function renderQuotaCard(d: DashboardPayload): string {
       </div>
     </section>
   `;
+}
+
+function spendUnknown(p: ProviderPublicConfig): boolean {
+  return typeof p.sync.usageMonthlyUsd !== 'number' && p.proxyStats.costMonthUsd === 0 && p.proxyStats.unpricedMonth > 0;
+}
+
+function spendText(p: ProviderPublicConfig, d: DashboardPayload): string {
+  if (spendUnknown(p)) return d.settings.locale === 'en' ? 'no price yet' : 'chưa có giá';
+  return fmtMoney(p.sync.usageMonthlyUsd ?? p.proxyStats.costMonthUsd, d);
 }
 
 function renderApiGlanceCard(d: DashboardPayload): string {
@@ -654,7 +740,7 @@ function renderApiGlanceCard(d: DashboardPayload): string {
                     typeof p.sync.balanceRaw === 'number' && p.sync.balanceCurrency
                       ? `${p.sync.balanceRaw.toFixed(2)} ${p.sync.balanceCurrency}`
                       : p.monthlyBudgetUsd
-                        ? `${fmtMoney(p.sync.usageMonthlyUsd ?? p.proxyStats.costMonthUsd, d)} / ${fmtMoney(p.monthlyBudgetUsd, d)}`
+                        ? `${spendText(p, d)} / ${fmtMoney(p.monthlyBudgetUsd, d)}`
                         : p.sync.tierLabel || translateSyncMessage(p.sync.message, p.sync.status, locale);
 
                   return `
@@ -680,11 +766,20 @@ function renderApiGlanceCard(d: DashboardPayload): string {
 }
 
 function renderOverviewTab(d: DashboardPayload): string {
+  const board = bridge.host === 'orca' ? state.usage.board : null;
+  if (!board && waitingForUsage()) return waitingNote();
+  const f = usageFormat();
+  const speed = {
+    meanTps: d.kpis.meanTps,
+    points: d.recentSteps.slice(0, 14).reverse().map((s) => s.tps ?? 0).filter((v) => v > 0),
+    range: rangeLabel(d.range, f.en),
+  };
   return `
     <div class="view-stack">
+      ${usageProblem()}
       ${renderAlerts(d)}
-      ${renderBentoMetrics(d)}
-      ${renderContextCard(d)}
+      ${board ? `<div class="sys-note" role="status">${usageScanNote(board, f)}</div>${renderUsageCards(board, speed, f)}` : renderBentoMetrics(d)}
+      ${board ? renderLatestContext(board, f) : renderContextCard(d)}
       ${renderQuotaCard(d)}
       ${renderApiGlanceCard(d)}
     </div>
@@ -726,7 +821,7 @@ function renderProviderCard(p: ProviderPublicConfig, d: DashboardPayload): strin
 
   const spendMonth = p.sync.usageMonthlyUsd ?? p.proxyStats.costMonthUsd;
   const budgetPct =
-    p.monthlyBudgetUsd && p.monthlyBudgetUsd > 0
+    !spendUnknown(p) && p.monthlyBudgetUsd && p.monthlyBudgetUsd > 0
       ? Math.min(100, (spendMonth / p.monthlyBudgetUsd) * 100)
       : null;
 
@@ -746,7 +841,7 @@ function renderProviderCard(p: ProviderPublicConfig, d: DashboardPayload): strin
     typeof p.sync.balanceRaw === 'number' && p.sync.balanceCurrency
       ? `${p.sync.balanceRaw.toFixed(2)} ${p.sync.balanceCurrency}`
       : p.monthlyBudgetUsd
-        ? `${fmtMoney(spendMonth, d)}`
+        ? spendText(p, d)
         : '';
 
   const heroSub =
@@ -1186,8 +1281,27 @@ function renderAnalyticsTab(d: DashboardPayload): string {
             .join('')}</div>`;
   }
 
+  if (waitingForUsage()) return waitingNote();
+  const board = bridge.host === 'orca' ? state.usage.board : null;
+  if (board && !waitingForUsage() && board.range === state.range) {
+    const stats = renderUsageStats(
+      board,
+      {
+        metric: state.chartMetric,
+        view: state.trendView === 'heatmap' ? 'heatmap' : 'curve',
+        rank: state.analyticsRankTab,
+        sort: state.analyticsSort,
+        extraRank: rankBody,
+        extraRankLabel: hasOrca ? `${tr.rankOrca} (${d.orcaSessions!.length})` : '',
+      },
+      usageFormat()
+    );
+    return usageProblem() + stats;
+  }
+
   return `
     <div class="view-stack">
+      ${usageProblem()}
       <section class="panel">
         <div class="analytics-toolbar">
           <div class="seg-track">
@@ -1345,9 +1459,38 @@ function renderStepsTab(d: DashboardPayload): string {
     { id: 'HIGH_COST', label: tr.anomalyHighCost },
   ];
 
+  if (waitingForUsage()) return waitingNote();
+  const f = usageFormat();
+  const board = bridge.host === 'orca' && state.usage.board?.range === state.range ? state.usage.board : null;
+  const logOnly = state.stepAnomaly === 'ERROR' || state.stepAnomaly === 'COMPACTION';
+  const turnsHtml =
+    board && !logOnly
+      ? renderUsageTurns(
+          board,
+          {
+            search: state.stepSearch,
+            flag: state.stepAnomaly,
+            expanded: state.expandedStepId,
+            timing: new Map(d.recentSteps.map((s) => [s.source === 'local' ? `${s.sessionId}:${s.stepIndex}` : s.id, s])),
+          },
+          f
+        )
+      : '';
+  const stepNote = !board
+    ? ''
+    : logOnly
+      ? f.en
+        ? 'Errors and compactions are only recorded by Antigravity and proxied API.'
+        : 'Lỗi và điểm nén chỉ có ở nhật ký Antigravity và API qua proxy.'
+      : f.en
+        ? `Latest ${board.turns.length} of ${board.totals.turns.toLocaleString('en-US')} turns. Speed is only available for Antigravity and proxied API.`
+        : `${board.turns.length} lượt mới nhất trong ${board.totals.turns.toLocaleString('vi-VN')} lượt. Tốc độ chỉ có ở Antigravity và API qua proxy.`;
+
   return `
     <div class="view-stack">
+      ${usageProblem()}
       <div class="panel">
+        ${board ? `<div class="analytics-toolbar">${rangeFilter(state.range, f)}${agentFilter(board, f)}</div><div class="sys-note">${stepNote}</div>` : ''}
         <div class="step-toolbar">
           <input
             id="ql-step-search"
@@ -1367,7 +1510,9 @@ function renderStepsTab(d: DashboardPayload): string {
 
         <div class="step-list">
           ${
-            filtered.length === 0
+            turnsHtml
+              ? turnsHtml
+              : filtered.length === 0 || (board && !logOnly)
               ? `<div class="empty-inline">${esc(tr.stepsEmpty)}</div>`
               : filtered
                   .map((s) => {
@@ -1872,6 +2017,13 @@ function render(): void {
 }
 
 function bindDynamicInputs(): void {
+  const agentSelect = document.getElementById('ql-agent-filter') as HTMLSelectElement | null;
+  agentSelect?.addEventListener('change', () => {
+    state.usage.agent = agentSelect.value;
+    render();
+    void refreshSystem();
+  });
+
   const searchEl = document.getElementById('ql-step-search') as HTMLInputElement | null;
   if (searchEl) {
     searchEl.addEventListener('input', () => {
@@ -2296,6 +2448,7 @@ document.addEventListener('click', async (ev) => {
         format: fmt,
         range: state.range,
         sourceFilter: state.sourceFilter,
+        ...(bridge.host === 'orca' ? { agent: state.usage.agent } : {}),
       });
       if (res && typeof res.text === 'string') {
         const tr = getDict();
@@ -2327,6 +2480,7 @@ document.addEventListener('click', async (ev) => {
         format: 'markdown',
         range: state.range,
         sourceFilter: state.sourceFilter,
+        ...(bridge.host === 'orca' ? { agent: state.usage.agent } : {}),
       });
       if (res && typeof res.text === 'string') {
         await bridge.sendMessage(res.text);
@@ -2441,6 +2595,7 @@ async function boot(): Promise<void> {
         state.dashboard = incoming;
         document.documentElement.lang = state.dashboard.settings.locale;
         render();
+        void refreshSystem();
       },
       onSystemChanged() {
         void refreshSystem();

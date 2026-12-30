@@ -92,7 +92,7 @@ export function createQuotaLensRuntime(options: QuotaLensServerOptions): QuotaLe
   const proxy = new MeteringProxyServer(vault);
 
   const server = new McpServer(
-    { name: 'quota-lens', version: '1.1.0' },
+    { name: 'quota-lens', version: '1.2.0' },
     { capabilities: { tools: {}, resources: {} } }
   );
 

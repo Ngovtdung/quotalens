@@ -1,4 +1,5 @@
 import type { DailyBucket, LocaleId } from '../shared/types.js';
+import type { UsageCell } from '../system/types.js';
 import type { I18nDict } from './i18n.js';
 
 function esc(s: string): string {
@@ -360,6 +361,50 @@ export function renderHeatmap90dHtml(
       </div>
     </div>
   `;
+}
+
+export function renderHeatmapHtml(
+  heat: { days: string[]; cells: UsageCell[] },
+  metric: 'cost' | 'tokens',
+  describe: (c: UsageCell) => string,
+  say: (vi: string, en: string) => string
+): string {
+  const byDay = new Map<string, UsageCell>();
+  for (const c of heat.cells) {
+    const day = byDay.get(c.key);
+    byDay.set(c.key, {
+      ...c,
+      turns: c.turns + (day?.turns ?? 0),
+      tokens: c.tokens + (day?.tokens ?? 0),
+      unpricedTurns: c.unpricedTurns + (day?.unpricedTurns ?? 0),
+      costUsd: c.costUsd === null && !day?.costUsd ? null : (c.costUsd ?? 0) + (day?.costUsd ?? 0),
+    });
+  }
+  const size = (c: UsageCell) => (metric === 'cost' ? (c.costUsd ?? 0) : c.tokens);
+  const max = Math.max(...[...byDay.values()].map(size), 1e-9);
+  const names = say('CN,T2,T3,T4,T5,T6,T7', 'Sun,Mon,Tue,Wed,Thu,Fri,Sat').split(',');
+  const lead = new Date(`${heat.days[0]}T12:00:00`).getDay();
+  const cell = (day: string) => {
+    const hit = byDay.get(day);
+    const ratio = hit ? size(hit) / max : 0;
+    const level = !hit ? 0 : ratio >= 0.75 ? 4 : ratio >= 0.45 ? 3 : ratio >= 0.2 ? 2 : 1;
+    const tip = `${day.slice(8)}/${day.slice(5, 7)}: ${hit ? describe(hit) : say('không có lượt nào', 'no turns')}`;
+    return `<div class="hm-day lv-${level}" tabindex="0" title="${esc(tip)}" aria-label="${esc(tip)}">${day.slice(8)}</div>`;
+  };
+  return `
+    <div class="hm-calendar">
+      ${names.map((n) => `<div class="hm-name">${n}</div>`).join('')}
+      ${'<div></div>'.repeat(lead)}
+      ${heat.days.map(cell).join('')}
+    </div>
+    <div class="hm-footer">
+      <span>${byDay.size}/${heat.days.length} ${say('ngày có dùng; chỉ mục giữ 32 ngày', 'active days; the index keeps 32 days')}</span>
+      <div class="heatmap-legend">
+        <span>${say('Ít', 'Less')}</span>
+        ${[0, 1, 2, 3, 4].map((n) => `<div class="hm-cell${n > 0 ? ` lv-${n}` : ''}"></div>`).join('')}
+        <span>${say('Nhiều', 'More')}</span>
+      </div>
+    </div>`;
 }
 
 // Keep alias export for any external caller

@@ -36,7 +36,8 @@ import {
 import { SettingsStore } from '../server/settings-store.js';
 import { LocalTranscriptScanner } from '../server/transcript-scanner.js';
 import { SystemMonitor, type MonitorOptions, type SnapshotInput } from '../system/monitor.js';
-import type { SystemRange, SystemSnapshot } from '../system/types.js';
+import type { SystemRange, SystemSnapshot, UsageBoard } from '../system/types.js';
+import { usageCsv, usageJson, usageMarkdown, usageSummary } from '../system/usage-report.js';
 
 export interface Disposable {
   dispose(): void;
@@ -102,6 +103,7 @@ export interface OrcaWorkerRuntime {
 
 const ALERT_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
 const PROXY_POLL_INTERVAL_MS = 15_000;
+const RANGE_IDS: RangeId[] = ['today', '7d', '14d', '30d', 'all'];
 const MIRRORED_SETTING_KEYS = [
   'currency',
   'autoSyncIntervalSec',
@@ -187,7 +189,9 @@ export function computeStatusBarState(payload: DashboardPayload): StatusBarPaylo
       lowestBalanceStr = formatCompactMoney(p.sync.balanceUsd, cur, fx);
     }
 
-    if (p.monthlyBudgetUsd && p.monthlyBudgetUsd > 0) {
+    const spendUnknown =
+      typeof p.sync.usageMonthlyUsd !== 'number' && p.proxyStats.costMonthUsd === 0 && p.proxyStats.unpricedMonth > 0;
+    if (p.monthlyBudgetUsd && p.monthlyBudgetUsd > 0 && !spendUnknown) {
       const spend = p.sync.usageMonthlyUsd ?? p.proxyStats.costMonthUsd;
       const pct = (spend / p.monthlyBudgetUsd) * 100;
       if (pct > worstBudgetPct) {
@@ -460,6 +464,13 @@ export async function createOrcaWorkerRuntime(
       proxyRunning: status.running,
     };
   };
+  const readUsage = (range: unknown, agent: unknown): UsageBoard => {
+    if (!system) throw new Error('Không mở được kho số liệu toàn máy.');
+    return system.usage(
+      { range: RANGE_IDS.find((r) => r === range) ?? '7d', agent: typeof agent === 'string' ? agent.slice(0, 40) : '' },
+      systemInput()
+    );
+  };
   let tightestFailed = false;
   const readTightest = (payload?: DashboardPayload): SystemSnapshot['tightest'] => {
     try {
@@ -629,6 +640,10 @@ export async function createOrcaWorkerRuntime(
       const orcaSessions = await readOrcaSessions();
       return { system: system.snapshot(range, { ...systemInput(), orcaSessions }) };
     })
+  );
+
+  disposables.push(
+    orca.panels.handle('ql_get_usage', async (input) => ({ usage: readUsage(input?.range, input?.agent) }))
   );
 
   disposables.push(
@@ -893,6 +908,7 @@ export async function createOrcaWorkerRuntime(
         format?: 'markdown' | 'csv' | 'json';
         range?: RangeId;
         sourceFilter?: SourceFilter;
+        agent?: string;
       };
       const format = args.format || 'markdown';
       const payload = await buildSnapshot({
@@ -901,14 +917,15 @@ export async function createOrcaWorkerRuntime(
       });
       let text = '';
       let filename = `quotalens-${payload.range}`;
+      const board = system ? readUsage(args.range, args.agent) : null;
       if (format === 'markdown') {
-        text = buildMarkdownReport(payload);
+        text = board ? usageMarkdown(board, payload) : buildMarkdownReport(payload);
         filename += '.md';
       } else if (format === 'csv') {
-        text = buildStepsCsvReport(payload);
+        text = board ? usageCsv(board) : buildStepsCsvReport(payload);
         filename += '.csv';
       } else {
-        text = JSON.stringify(payload, null, 2);
+        text = board ? usageJson(board, payload) : JSON.stringify(payload, null, 2);
         filename += '.json';
       }
       return { filename, format, text };
@@ -953,7 +970,7 @@ export async function createOrcaWorkerRuntime(
     orca.commands.register('quotalens.summary', async () => {
       const dashboard = await buildSnapshot();
       await updateStatusBar(dashboard);
-      return buildConciseModelSummary(dashboard);
+      return system ? usageSummary(readUsage('7d', ''), dashboard) : buildConciseModelSummary(dashboard);
     })
   );
 
@@ -992,8 +1009,10 @@ export async function createOrcaWorkerRuntime(
         // Ignore teardown disposal errors
       }
     }
-    await system?.dispose();
-    await proxy.stop().catch(() => {});
+    const [closed] = await Promise.allSettled([system?.dispose(), proxy.stop()]);
+    if (closed.status === 'rejected') {
+      orca.log(`[quota-lens] system index close failed: ${closed.reason instanceof Error ? closed.reason.message : 'lỗi'}`);
+    }
   };
 
   return {

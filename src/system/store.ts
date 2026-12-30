@@ -48,6 +48,8 @@ export interface UsageRow {
   tier: string;
   session: string;
   day: string;
+  hour: string;
+  slot: number;
   turns: number;
   input: number;
   cacheRead: number;
@@ -495,17 +497,30 @@ export class UsageStore {
     });
   }
 
-  query(fromMs: number, toMs: number): UsageRow[] {
+  query(fromMs: number, toMs: number, marks: number[] = []): UsageRow[] {
+    const slot = marks.length > 0 ? `case ${marks.map((m, i) => `when ts >= ${Math.round(m)} then ${i}`).join(' ')} else ${marks.length} end` : '0';
+    const hour = marks.length > 0 ? `case when ts >= ${Math.round(marks[0])} then strftime('%H', ts / 1000, 'unixepoch', 'localtime') else '' end` : "''";
     return this.db
       .prepare(`select agent, model, tier, session,
           coalesce((select account from launches l where l.session = t.session and l.from_ts <= t.ts order by l.from_ts desc limit 1), '') as account,
           date(ts / 1000, 'unixepoch', 'localtime') as day,
+          ${hour} as hour, ${slot} as slot,
           count(*) as turns, sum(input) as input, sum(cache_read) as cacheRead,
           sum(cache_write_5m) as cacheWrite5m, sum(cache_write_1h) as cacheWrite1h,
           sum(output) as output, max(ts) as lastTs
         from turns t where ts >= ? and ts <= ?
-        group by agent, model, tier, session, account, day`)
+        group by agent, model, tier, session, account, day, hour, slot`)
       .all(fromMs, toMs) as unknown as UsageRow[];
+  }
+
+  recent(fromMs: number, toMs: number, agent: string, limit: number): Array<UsageRow & { key: string }> {
+    return this.db
+      .prepare(`select key, agent, model, tier, session, '' as account,
+          date(ts / 1000, 'unixepoch', 'localtime') as day, '' as hour, 0 as slot, 1 as turns,
+          input, cache_read as cacheRead, cache_write_5m as cacheWrite5m, cache_write_1h as cacheWrite1h, output, ts as lastTs
+        from turns where ts >= ? and ts <= ? and (? = '' or agent = ?)
+        order by ts desc limit ?`)
+      .all(fromMs, toMs, agent, agent, limit) as unknown as Array<UsageRow & { key: string }>;
   }
 
   sessionDirs(): Map<string, string> {

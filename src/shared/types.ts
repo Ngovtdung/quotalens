@@ -206,6 +206,7 @@ export interface ProviderPublicConfig {
     tokensToday: number;
     costTodayUsd: number;
     costMonthUsd: number;
+    unpricedMonth: number;
     lastCallAt: string | null;
   };
   proxyUrl: string;

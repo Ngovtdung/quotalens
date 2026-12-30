@@ -413,12 +413,14 @@ export class ProviderVault {
       let tokensToday = 0;
       let costTodayUsd = 0;
       let costMonthUsd = 0;
+      let unpricedMonth = 0;
       let lastCallAt: string | null = null;
 
       for (const s of this.proxySteps) {
         if (s.providerId !== rec.id) continue;
         if (s.createdAtMs >= monthMs) {
           costMonthUsd += s.costUsd ?? 0;
+          if (s.costUsd === null) unpricedMonth++;
         }
         if (s.createdAtMs >= dayMs) {
           requestsToday++;
@@ -464,6 +466,7 @@ export class ProviderVault {
           tokensToday,
           costTodayUsd: +costTodayUsd.toFixed(6),
           costMonthUsd: +costMonthUsd.toFixed(6),
+          unpricedMonth,
           lastCallAt,
         },
         proxyUrl: `http://127.0.0.1:${proxyPort}/p/${rec.id}${suffix}`,

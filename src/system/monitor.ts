@@ -1,13 +1,15 @@
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { detectStepAnomalies } from '../server/metrics.js';
 import { resolveModelPricing } from '../shared/pricing-catalog.js';
-import type { ProviderPublicConfig, UsageStepRecord } from '../shared/types.js';
+import type { ProviderPublicConfig, RangeId, UsageStepRecord } from '../shared/types.js';
 import { mergeLimits, tightestLimit } from './limits.js';
 import type { SystemAgent } from './readers.js';
 import { UsageStore, type ScanResult, type ScanRoots, type UsageRow } from './store.js';
 import type {
   AccountCard,
+  AgentLimits,
   ExtraSource,
   GroupDim,
   GroupRow,
@@ -16,6 +18,9 @@ import type {
   SourceRow,
   SystemRange,
   SystemSnapshot,
+  TurnRow,
+  UsageBoard,
+  UsageCell,
   UsageTotals,
 } from './types.js';
 
@@ -26,6 +31,10 @@ const DAY_MS = 86_400_000;
 const TICK_SEC = 60;
 const DEFAULT_SCAN_SEC = 300;
 const MAX_ROWS = 40;
+const MAX_TURNS = 150;
+const WINDOW_DAYS = 32;
+const RANGES: RangeId[] = ['today', '7d', '14d', '30d', 'all'];
+const RANGE_DAYS = { '7d': 7, '14d': 14, '30d': 30 };
 const PENDING = 'Chưa lấy được, chờ duyệt nguồn';
 const NO_LIMIT = 'Nhật ký trên máy không ghi hạn mức';
 const limitGap = (agent: string) => (['claude', 'codex', 'antigravity', 'agy'].includes(agent) ? PENDING : NO_LIMIT);
@@ -98,6 +107,7 @@ const emptyTotals = (): UsageTotals => ({
   output: 0,
   tokens: 0,
   costUsd: null,
+  savedUsd: null,
   unpricedTurns: 0,
   lastTs: 0,
 });
@@ -112,19 +122,24 @@ function addUsage(to: UsageTotals, u: UsageTotals): void {
   to.unpricedTurns += u.unpricedTurns;
   to.lastTs = Math.max(to.lastTs, u.lastTs);
   if (u.costUsd !== null) to.costUsd = +((to.costUsd ?? 0) + u.costUsd).toFixed(6);
+  if (u.savedUsd !== null) to.savedUsd = +((to.savedUsd ?? 0) + u.savedUsd).toFixed(6);
 }
 
-function equivalentCostUsd(r: UsageRow): number | null {
+function equivalentCostUsd(r: UsageRow): { cost: number; saved: number } | null {
   const { pricing, family } = resolveModelPricing(r.model, Date.parse(`${r.day}T12:00:00`));
   if (!pricing) return null;
   const premium = r.tier === 'fast' ? 2 : r.tier === 'long' && /haiku-5-5/.test(r.model) ? 5 : 1;
   const [write5m, write1h] = family === 'Claude' ? [1.25, 2] : family === 'GPT' ? [1.25, 1.25] : [1, 1];
   const input = pricing.input * (r.input + r.cacheWrite5m * write5m + r.cacheWrite1h * write1h);
-  return (premium * (input + pricing.cache * r.cacheRead + pricing.output * r.output)) / 1_000_000;
+  const surcharge = pricing.input * (r.cacheWrite5m * (write5m - 1) + r.cacheWrite1h * (write1h - 1));
+  return {
+    cost: (premium * (input + pricing.cache * r.cacheRead + pricing.output * r.output)) / 1_000_000,
+    saved: (premium * ((pricing.input - pricing.cache) * r.cacheRead - surcharge)) / 1_000_000,
+  };
 }
 
 function rowUsage(r: UsageRow): UsageTotals {
-  const costUsd = equivalentCostUsd(r);
+  const price = equivalentCostUsd(r);
   const cacheWrite = r.cacheWrite5m + r.cacheWrite1h;
   return {
     turns: r.turns,
@@ -133,8 +148,9 @@ function rowUsage(r: UsageRow): UsageTotals {
     cacheWrite,
     output: r.output,
     tokens: r.input + r.cacheRead + cacheWrite + r.output,
-    costUsd,
-    unpricedTurns: costUsd === null ? r.turns : 0,
+    costUsd: price && price.cost,
+    savedUsd: price && price.saved,
+    unpricedTurns: price ? 0 : r.turns,
     lastTs: r.lastTs,
   };
 }
@@ -148,6 +164,7 @@ function proxyUsage(s: UsageStepRecord): UsageTotals {
     output: s.outputTokens,
     tokens: s.totalTokens,
     costUsd: s.costUsd,
+    savedUsd: s.cacheSavingsUsd ?? null,
     unpricedTurns: s.costUsd === null ? 1 : 0,
     lastTs: s.createdAtMs,
   };
@@ -164,7 +181,54 @@ interface Placed {
   session: string;
   dir: string;
   day: string;
+  hour: string;
   usage: UsageTotals;
+}
+
+function groupBy(entries: Placed[], keyOf: (p: Placed) => string, name: (p: Placed) => { label: string; sub: string }): GroupRow[] {
+  const rows = new Map<string, GroupRow>();
+  for (const p of entries) {
+    const key = keyOf(p);
+    const row = rows.get(key) || { key, ...name(p), ...emptyTotals() };
+    addUsage(row, p.usage);
+    rows.set(key, row);
+  }
+  return [...rows.values()].sort((a, b) => b.tokens - a.tokens);
+}
+
+function cellsBy(entries: Placed[], keyOf: (p: Placed) => string): UsageCell[] {
+  const cells = new Map<string, UsageTotals & { key: string; agent: string }>();
+  for (const p of entries) {
+    const key = keyOf(p);
+    const cell = cells.get(`${key}|${p.agent}`) || { key, agent: p.agent, ...emptyTotals() };
+    addUsage(cell, p.usage);
+    cells.set(`${key}|${p.agent}`, cell);
+  }
+  return [...cells.values()].map(({ key, agent, turns, tokens, costUsd, unpricedTurns }) => ({ key, agent, turns, tokens, costUsd, unpricedTurns }));
+}
+
+function sumUsage(entries: Placed[]): UsageTotals {
+  const total = emptyTotals();
+  for (const p of entries) addUsage(total, p.usage);
+  return total;
+}
+
+function topRows(rows: GroupRow[]): GroupRow[] {
+  const keep = new Set<GroupRow>();
+  for (const by of ['tokens', 'costUsd', 'turns'] as const) {
+    for (const r of [...rows].sort((a, b) => (b[by] ?? 0) - (a[by] ?? 0)).slice(0, MAX_ROWS)) keep.add(r);
+  }
+  return rows.filter((r) => keep.has(r));
+}
+
+function dayKeys(fromMs: number, toMs: number): string[] {
+  const keys: string[] = [];
+  const d = new Date(dayStart(fromMs));
+  while (d.getTime() <= toMs) {
+    keys.push(dayKey(d.getTime()));
+    d.setDate(d.getDate() + 1);
+  }
+  return keys;
 }
 
 export class SystemMonitor {
@@ -174,7 +238,7 @@ export class SystemMonitor {
   private running: Promise<boolean> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private idleSec = Infinity;
-  private cached = new Map<SystemRange, { rev: number; from: number; rows: UsageRow[] }>();
+  private cached: { rev: number; at: number; rows: UsageRow[] } | null = null;
   private readonly home: string;
   private readonly orcaDir: string;
   private readonly now: () => number;
@@ -208,8 +272,11 @@ export class SystemMonitor {
   async dispose(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    this.store.close();
-    await this.running;
+    try {
+      this.store.close();
+    } finally {
+      await this.running;
+    }
   }
 
   private roots(): ScanRoots {
@@ -275,18 +342,50 @@ export class SystemMonitor {
     return first || scan.changed || limitsBefore !== JSON.stringify([...this.extraLimits]);
   }
 
-  private rangeStart(range: SystemRange): number {
-    return range === 'today' ? dayStart(this.now()) : this.now() - (range === '7d' ? 7 : 30) * DAY_MS;
+  private rangeStart(range: RangeId): number {
+    if (range === 'today') return dayStart(this.now());
+    if (range !== 'all') return this.now() - RANGE_DAYS[range] * DAY_MS;
+    const d = new Date(dayStart(this.now()));
+    d.setDate(d.getDate() - WINDOW_DAYS + 1);
+    return d.getTime();
   }
 
-  private rows(range: SystemRange): UsageRow[] {
-    const hit = this.cached.get(range);
+  private outsideProxy(input: SnapshotInput): UsageStepRecord[] {
+    const from = this.rangeStart('all');
+    return input.proxySteps.filter(
+      (s) => s.createdAtMs >= from && !this.store.hasMatchingTurn(s.createdAtMs, s.outputTokens, s.totalTokens)
+    );
+  }
+
+  private entries(range: RangeId, proxied: UsageStepRecord[], dirs: Map<string, string>): Placed[] {
     const from = this.rangeStart(range);
+    return [
+      ...this.rows(range).map((r) => ({ ...r, dir: cleanDir(dirs.get(r.session) || ''), usage: rowUsage(r) })),
+      ...proxied
+        .filter((s) => s.createdAtMs >= from)
+        .map((s) => ({
+          agent: 'api' as const,
+          account: s.providerId || s.client,
+          model: s.modelId,
+          session: s.sessionId,
+          dir: '',
+          day: dayKey(s.createdAtMs),
+          hour: String(new Date(s.createdAtMs).getHours()).padStart(2, '0'),
+          usage: proxyUsage(s),
+        })),
+    ];
+  }
+
+  private rows(range: RangeId): UsageRow[] {
+    const now = this.now();
     const rev = this.store.revision;
-    if (hit && hit.rev === rev && from - hit.from < 10 * 60_000) return hit.rows;
-    const rows = this.store.query(from, this.now() + 60_000);
-    this.cached.set(range, { rev, from, rows });
-    return rows;
+    const hit = this.cached;
+    if (!hit || hit.rev !== rev || now - hit.at >= 10 * 60_000 || dayStart(now) !== dayStart(hit.at)) {
+      const marks = RANGES.slice(0, -1).map((r) => this.rangeStart(r));
+      this.cached = { rev, at: now, rows: this.store.query(this.rangeStart('all'), now + 60_000, marks) };
+    }
+    const last = RANGES.indexOf(range);
+    return this.cached!.rows.filter((r) => r.slot <= last);
   }
 
   private accountLabel(agent: string, account: string, input: SnapshotInput): string {
@@ -315,7 +414,14 @@ export class SystemMonitor {
       if (!p.enabled || !p.monthlyBudgetUsd) continue;
       const billed = p.sync?.usageMonthlyUsd;
       const metered = p.proxyStats?.costMonthUsd ?? 0;
-      const known = typeof billed === 'number' || metered > 0 || input.proxyRunning;
+      const unpriced = typeof billed === 'number' ? 0 : (p.proxyStats?.unpricedMonth ?? 0);
+      const known = typeof billed === 'number' || metered > 0 || (input.proxyRunning && unpriced === 0);
+      const reason =
+        unpriced > 0
+          ? `Tháng này có ${unpriced.toLocaleString('vi-VN')} lượt qua proxy dùng model chưa có giá, chưa tính vào chi tiêu`
+          : known
+            ? ''
+            : 'Nhà cung cấp không trả số chi tiêu và proxy đang tắt';
       const spend = billed ?? metered;
       result.push({
         agent: 'api',
@@ -327,7 +433,7 @@ export class SystemMonitor {
         readAt: this.now(),
         status: !known ? 'unavailable' : typeof billed === 'number' ? 'measured' : 'estimated',
         source: 'budget',
-        ...(known ? {} : { reason: 'Nhà cung cấp không trả số chi tiêu và proxy đang tắt' }),
+        ...(reason ? { reason } : {}),
       });
     }
     return mergeLimits(result, this.now());
@@ -341,51 +447,16 @@ export class SystemMonitor {
   }
 
   snapshot(range: SystemRange, input: SnapshotInput): SystemSnapshot {
-    const totals = emptyTotals();
-    const apiTotals = emptyTotals();
-    const groups: Record<GroupDim, Map<string, GroupRow>> = {
-      agent: new Map(),
-      account: new Map(),
-      model: new Map(),
-      bot: new Map(),
-      session: new Map(),
-      workspace: new Map(),
+    const entries = this.entries(range, this.outsideProxy(input), this.store.sessionDirs());
+    const name = (p: Placed) => agentLabel(p.agent);
+    const groups: Record<GroupDim, GroupRow[]> = {
+      agent: groupBy(entries, (p) => p.agent, (p) => ({ label: name(p), sub: '' })),
+      account: groupBy(entries, (p) => `${p.agent}|${p.account}`, (p) => ({ label: this.accountLabel(p.agent, p.account, input), sub: name(p) })),
+      model: groupBy(entries, (p) => p.model, (p) => ({ label: p.model, sub: name(p) })),
+      bot: groupBy(entries, (p) => botOf(p.dir), (p) => ({ label: botOf(p.dir) || 'Không phải bot', sub: '' })),
+      session: this.sessionRows(entries),
+      workspace: groupBy(entries, (p) => p.dir.toLowerCase(), (p) => ({ label: p.dir || 'Nhật ký không ghi thư mục', sub: '' })),
     };
-    const days = new Map<string, SystemSnapshot['days'][number]>();
-    const place = (p: Placed) => {
-      const add = (dim: GroupDim, key: string, label: string, sub: string) => {
-        const row = groups[dim].get(key) || { key, label, sub, ...emptyTotals() };
-        addUsage(row, p.usage);
-        groups[dim].set(key, row);
-      };
-      const name = agentLabel(p.agent);
-      const bot = botOf(p.dir);
-      add('agent', p.agent, name, '');
-      add('account', `${p.agent}|${p.account}`, this.accountLabel(p.agent, p.account, input), name);
-      add('model', p.model, p.model, name);
-      add('bot', bot, bot || 'Không phải bot', '');
-      add('session', p.session, p.session.slice(0, 8), [name, bot || p.dir].filter(Boolean).join(' · '));
-      add('workspace', p.dir.toLowerCase(), p.dir || 'Nhật ký không ghi thư mục', '');
-      const bucket = days.get(`${p.day}|${p.agent}`) || { day: p.day, agent: p.agent, tokens: 0, costUsd: 0 };
-      bucket.tokens += p.usage.tokens;
-      bucket.costUsd += p.usage.costUsd ?? 0;
-      days.set(`${p.day}|${p.agent}`, bucket);
-    };
-
-    const dirs = this.store.sessionDirs();
-    for (const r of this.rows(range)) {
-      const usage = rowUsage(r);
-      addUsage(totals, usage);
-      place({ ...r, dir: cleanDir(dirs.get(r.session) || ''), usage });
-    }
-    const from = this.rangeStart(range);
-    for (const s of input.proxySteps) {
-      if (s.createdAtMs < from || this.store.hasMatchingTurn(s.createdAtMs, s.outputTokens, s.totalTokens)) continue;
-      const usage = proxyUsage(s);
-      addUsage(apiTotals, usage);
-      place({ agent: 'api', account: s.providerId || s.client, model: s.modelId, session: s.sessionId, dir: '', day: dayKey(s.createdAtMs), usage });
-    }
-
     const dims = Object.keys(groups) as GroupDim[];
     const perDim = <T>(read: (dim: GroupDim) => T) => Object.fromEntries(dims.map((dim) => [dim, read(dim)])) as Record<GroupDim, T>;
     const limits = this.limits(input);
@@ -395,15 +466,138 @@ export class SystemMonitor {
       scanning: { ...this.scanState },
       firstScan: this.store.getMeta('firstScan'),
       lastScan: this.store.getMeta('lastScan'),
-      totals,
-      apiTotals,
-      groups: perDim((dim) => [...groups[dim].values()].sort((a, b) => b.tokens - a.tokens).slice(0, MAX_ROWS)),
-      hidden: perDim((dim) => Math.max(0, groups[dim].size - MAX_ROWS)),
-      days: [...days.values()].sort((a, b) => a.day.localeCompare(b.day)),
-      accounts: this.accountCards(limits, groups.account, input),
+      totals: sumUsage(entries),
+      apiTotals: sumUsage(entries.filter((p) => p.agent === 'api')),
+      groups: perDim((dim) => groups[dim].slice(0, MAX_ROWS)),
+      hidden: perDim((dim) => Math.max(0, groups[dim].length - MAX_ROWS)),
+      days: cellsBy(entries, (p) => p.day)
+        .map((c) => ({ day: c.key, agent: c.agent as SystemAgent, tokens: c.tokens, costUsd: c.costUsd ?? 0 }))
+        .sort((a, b) => a.day.localeCompare(b.day)),
+      accounts: this.accountCards(limits, new Map(groups.account.map((r) => [r.key, r])), input),
       tightest: this.tightest(input),
       sources: this.sources(limits, input),
     };
+  }
+
+  private sessionRows(entries: Placed[]): GroupRow[] {
+    return groupBy(entries, (p) => p.session, (p) => ({
+      label: p.session.slice(0, 8),
+      sub: [agentLabel(p.agent), botOf(p.dir) || p.dir].filter(Boolean).join(' · '),
+    }));
+  }
+
+  usage(ask: { range: RangeId; agent: string }, input: SnapshotInput): UsageBoard {
+    const now = this.now();
+    const dirs = this.store.sessionDirs();
+    const proxied = this.outsideProxy(input);
+    const read = new Map<RangeId, Placed[]>();
+    const entries = (range: RangeId): Placed[] => {
+      const got = read.get(range) || this.entries(range, proxied, dirs);
+      read.set(range, got);
+      return got;
+    };
+    const own = (list: Placed[]) => (ask.agent ? list.filter((p) => p.agent === ask.agent) : list);
+    const picked = own(entries(ask.range));
+    const models = groupBy(picked, (p) => p.model, (p) => ({ label: p.model, sub: agentLabel(p.agent) }));
+    const sessions = this.sessionRows(picked);
+    const today = dayKey(now);
+    const windowed = entries('all');
+    const seen = new Set<string>(windowed.map((p) => p.agent));
+    const [newest] = this.turns('all', '', 1, proxied, dirs);
+    return {
+      generatedAt: now,
+      range: ask.range,
+      agent: ask.agent,
+      agents: [...READABLE, 'api'].filter((id) => seen.has(id)).map((id) => ({ id, label: agentLabel(id) })),
+      totals: sumUsage(picked),
+      keys:
+        ask.range === 'today'
+          ? Array.from({ length: new Date(now).getHours() + 1 }, (_, h) => `${today} ${String(h).padStart(2, '0')}:00`)
+          : dayKeys(this.rangeStart(ask.range), now),
+      series: cellsBy(picked, (p) => (ask.range === 'today' ? `${p.day} ${p.hour}:00` : p.day)),
+      heat: { days: dayKeys(this.rangeStart('all'), now), cells: cellsBy(own(windowed), (p) => p.day) },
+      models: topRows(models),
+      sessions: topRows(sessions),
+      hidden: { models: Math.max(0, models.length - MAX_ROWS), sessions: Math.max(0, sessions.length - MAX_ROWS) },
+      turns: this.turns(ask.range, ask.agent, MAX_TURNS, proxied, dirs),
+      overview: {
+        today: sumUsage(entries('today')),
+        week: sumUsage(entries('7d')),
+        weekKeys: dayKeys(this.rangeStart('7d'), now),
+        weekSeries: cellsBy(entries('7d'), (p) => p.day),
+        latest: newest
+          ? {
+              agent: newest.agent,
+              label: agentLabel(newest.agent),
+              session: newest.session,
+              usage: sumUsage(windowed.filter((p) => p.session === newest.session && p.agent === newest.agent)),
+              turn: newest,
+            }
+          : null,
+        limits: this.agentLimits(input),
+      },
+      scanning: { ...this.scanState },
+      lastScan: this.store.getMeta('lastScan'),
+    };
+  }
+
+  private turns(range: RangeId, agent: string, limit: number, proxied: UsageStepRecord[], dirs: Map<string, string>): TurnRow[] {
+    const from = this.rangeStart(range);
+    const row = (id: string, at: Pick<Placed, 'agent' | 'session' | 'model'>, u: UsageTotals): TurnRow => {
+      const contextTokens = u.input + u.cacheRead + u.cacheWrite;
+      const listedLimit = resolveModelPricing(at.model, u.lastTs).pricing?.contextLimit || null;
+      const contextLimit = listedLimit !== null && contextTokens <= listedLimit ? listedLimit : null;
+      return {
+        id,
+        agent: at.agent,
+        ts: u.lastTs,
+        session: at.session,
+        dir: cleanDir(dirs.get(at.session) || ''),
+        model: at.model,
+        input: u.input,
+        cacheRead: u.cacheRead,
+        cacheWrite: u.cacheWrite,
+        output: u.output,
+        tokens: u.tokens,
+        costUsd: u.costUsd,
+        savedUsd: u.savedUsd,
+        contextLimit,
+        flags: detectStepAnomalies({
+          status: 'DONE',
+          isCompaction: false,
+          contextTokens,
+          cacheHitRate: contextTokens > 0 ? u.cacheRead / contextTokens : null,
+          contextPct: contextLimit ? (contextTokens / contextLimit) * 100 : null,
+          costUsd: u.costUsd,
+        }),
+      };
+    };
+    const logged = agent === 'api' ? [] : this.store.recent(from, this.now() + 60_000, agent, limit).map((r) => row(r.key, r, rowUsage(r)));
+    const viaProxy = agent && agent !== 'api' ? [] : proxied.filter((s) => s.createdAtMs >= from);
+    return [
+      ...logged,
+      ...viaProxy.map((s) => row(s.id, { agent: 'api', session: s.sessionId, model: s.modelId }, proxyUsage(s))),
+    ]
+      .sort((a, b) => b.ts - a.ts)
+      .slice(0, limit);
+  }
+
+  private agentLimits(input: SnapshotInput): AgentLimits[] {
+    const limits = this.limits(input);
+    return [...READABLE, 'api'].flatMap((agent): AgentLimits[] => {
+      const own = limits.filter((l) => l.agent === agent);
+      const label = agentLabel(agent);
+      if (own.length === 0) {
+        return [{ agent, label, account: '', limits: [], reason: agent === 'api' ? 'Chưa đặt ngân sách tháng' : limitGap(agent) }];
+      }
+      return [...new Set(own.map((l) => l.account))].map((account) => ({
+        agent,
+        label,
+        account: agent === 'codex' && !account ? LATEST_CODEX : this.accountLabel(agent, account, input),
+        limits: own.filter((l) => l.account === account).sort((a, b) => a.windowMinutes - b.windowMinutes),
+        reason: '',
+      }));
+    });
   }
 
   private accountCards(limits: Limit[], usage: Map<string, GroupRow>, input: SnapshotInput): AccountCard[] {

@@ -1,6 +1,6 @@
 import type { DashboardPayload } from '../shared/types.js';
 
-function fmtMoney(usd: number, payload: DashboardPayload): string {
+export function fmtMoney(usd: number, payload: DashboardPayload): string {
   const cur = payload.settings.currency;
   const rate = payload.settings.fxRates[cur] || 1;
   const val = usd * rate;
@@ -10,7 +10,7 @@ function fmtMoney(usd: number, payload: DashboardPayload): string {
   return `${cur === 'USD' ? '$' : ''}${val.toFixed(cur === 'USD' ? 4 : 2)}${cur === 'USD' ? '' : ` ${cur}`}`;
 }
 
-function fmtTokens(n: number): string {
+export function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(Math.round(n));
@@ -68,7 +68,7 @@ export function buildMarkdownReport(payload: DashboardPayload): string {
   return lines.join('\n');
 }
 
-function csvCell(v: unknown): string {
+export function csvCell(v: unknown): string {
   const s = v === null || v === undefined ? '' : String(v);
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;

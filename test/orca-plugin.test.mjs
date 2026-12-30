@@ -148,7 +148,7 @@ test('Orca release manifest strictly complies with v2 schema and asset requireme
   assert.ok(html.includes('execCommand'), 'Missing Orca synchronous copy fallback');
   assert.ok(html.includes('saveAs'), 'Missing Orca native Save-As integration');
   assert.ok(html.includes('viewport-stage'), 'Missing viewport-locked scrolling stage');
-  assert.ok(html.includes('hm-cell'), 'Missing fixed-pixel CSS grid heatmap');
+  assert.ok(html.includes('hm-calendar'), 'Missing calendar heatmap');
   assert.equal(/--font-sans\s*:\s*var\([^;]*--font-sans/.test(html), false, 'Cyclic --font-sans definition breaks typography');
   assert.equal(/--font-mono\s*:\s*var\([^;]*--font-mono/.test(html), false, 'Cyclic --font-mono definition breaks monospace font');
   assert.equal(

@@ -1,4 +1,4 @@
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
@@ -168,6 +168,15 @@ function forMatchingLines(buf: Buffer, end: number, needles: Buffer[], onLine: (
   }
 }
 
+function fileStamp(path: string): string {
+  try {
+    const { size, mtimeMs } = statSync(path);
+    return `${size}@${mtimeMs};`;
+  } catch {
+    return '-;';
+  }
+}
+
 export class UsageStore {
   private upsertTurn: StatementSync;
   private upsertSession: StatementSync;
@@ -177,6 +186,7 @@ export class UsageStore {
   private saveLimit: StatementSync;
   private stopped = false;
   private changes = 0;
+  private touched = 0;
 
   static async open(file: string): Promise<UsageStore> {
     const { DatabaseSync } = await import('node:sqlite');
@@ -198,7 +208,8 @@ export class UsageStore {
         cache_read = max(cache_read, excluded.cache_read),
         cache_write_5m = max(cache_write_5m, excluded.cache_write_5m),
         cache_write_1h = max(cache_write_1h, excluded.cache_write_1h),
-        output = max(output, excluded.output)`);
+        output = max(output, excluded.output)
+      returning ts`);
     this.upsertSession = db.prepare(`
       insert into sessions (session, cwd, ts) values (?,?,?)
       on conflict(session) do update set cwd = excluded.cwd, ts = excluded.ts
@@ -218,6 +229,12 @@ export class UsageStore {
 
   get revision(): number {
     return this.changes;
+  }
+
+  takeOldestTouched(): number {
+    const oldest = this.touched;
+    this.touched = Infinity;
+    return oldest;
   }
 
   close(): void {
@@ -430,16 +447,19 @@ export class UsageStore {
 
   private saveTurn(t: Turn, bornMs: number): void {
     this.changes++;
-    this.upsertTurn.run(
+    const { ts } = this.upsertTurn.get(
       t.key, t.agent, t.ts, t.session, bornMs, t.model, t.tier,
       t.input, t.cacheRead, t.cacheWrite5m, t.cacheWrite1h, t.output
-    );
+    ) as { ts: number };
+    this.touched = Math.min(this.touched, ts);
     if (t.cwd) this.upsertSession.run(t.session, t.cwd, t.ts);
   }
 
   private async scanOpenCode(file: string, window: TimeWindow, perAgent: ScanResult['perAgent']): Promise<void> {
     const { DatabaseSync } = await import('node:sqlite');
     const entry = (perAgent.opencode = { files: 1, roots: [file] });
+    const stamp = fileStamp(file) + fileStamp(`${file}-wal`);
+    if (stamp === this.getMeta('opencodeFiles')) return;
     let source: DatabaseSync | null = null;
     try {
       source = new DatabaseSync(file, { readOnly: true });
@@ -456,7 +476,10 @@ export class UsageStore {
           where time_created between ? and ? and json_extract(data,'$.role') = 'assistant' and json_extract(data,'$.tokens.input') is not null`)
         .all(window.from, window.to) as unknown as Array<Record<string, number | string | null>>;
       const mark = createHash('sha1').update(JSON.stringify(rows)).digest('hex');
-      if (mark === this.getMeta('opencode')) return;
+      if (mark === this.getMeta('opencode')) {
+        this.setMeta('opencodeFiles', stamp);
+        return;
+      }
       this.transaction(() => {
         for (const r of rows) {
           this.saveTurn(
@@ -478,6 +501,7 @@ export class UsageStore {
           );
         }
         this.setMeta('opencode', mark);
+        this.setMeta('opencodeFiles', stamp);
       });
     } catch {
       entry.files = 0;
@@ -488,6 +512,7 @@ export class UsageStore {
 
   saveLaunches(data: LaunchData): void {
     this.changes++;
+    this.touched = 0;
     const launch = this.db.prepare('insert or replace into launches values (?,?,?)');
     const dir = this.db.prepare(`insert into sessions (session, launch_dir) values (?,?)
       on conflict(session) do update set launch_dir = excluded.launch_dir`);

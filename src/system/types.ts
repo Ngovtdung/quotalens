@@ -142,6 +142,7 @@ export interface ActiveSession {
   dir: string;
   model: string;
   lastTs: number;
+  turns: TurnRow[];
 }
 
 export interface UsageBoard {
@@ -155,7 +156,8 @@ export interface UsageBoard {
   heat: { days: string[]; cells: UsageCell[] };
   models: GroupRow[];
   sessions: GroupRow[];
-  hidden: { models: number; sessions: number };
+  folders: GroupRow[];
+  hidden: { models: number; sessions: number; folders: number };
   turns: TurnRow[];
   overview: {
     today: UsageTotals;

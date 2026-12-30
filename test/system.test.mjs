@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
+import { parse } from './mini-dom.mjs';
 
 const work = mkdtempSync(join(tmpdir(), 'quotalens-system-'));
 const bundle = join(work, 'system.mjs');
@@ -577,7 +578,6 @@ test('Worker: không mở được kho số liệu thì báo lỗi, phần cũ v
 });
 
 test('Màn hình: số thiếu hiện lý do chứ không hiện 0, chi phí quy đổi ghi rõ không phải tiền bị trừ', async () => {
-  const V = await load('src/ui/system-view.ts', 'view.mjs');
   const dir = tempDir();
   writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'ses-1.jsonl'), [
     claudeRow('m1', { model: 'model-la', cwd: 'C:\\<img src=x>' }),
@@ -585,19 +585,13 @@ test('Màn hình: số thiếu hiện lý do chứ không hiện 0, chi phí quy
   ]);
   const mon = await makeMonitor(dir);
   await mon.refresh();
-  const view = (range, dim) =>
-    V.renderSystemTab(
-      { snapshot: mon.snapshot(range, noInput), error: '', range, dim, warnPct: 75, criticalPct: 90 },
-      { esc: (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'), tokens: String, money: (n) => `$${n}` }
-    );
-  const today = view('today', 'workspace');
+  const today = await statsHtml('view.mjs', mon.usage({ range: 'today', agent: '' }, noInput), { rank: 'folders' });
   assert.match(today, /chưa có giá/);
-  assert.match(today, /Gói thuê bao không bị trừ số tiền này/);
-  assert.match(today, /chờ duyệt nguồn/);
+  assert.match(today, /gói thuê bao không bị trừ số tiền này/);
   assert.match(today, /&lt;img src=x&gt;/);
   assert.equal(today.includes('<img'), false);
-  assert.equal(today.includes('Token theo ngày'), false);
-  assert.match(view('7d', 'agent'), /Token theo ngày/);
+  assert.match(today, /theo giờ/);
+  assert.match(await statsHtml('view.mjs', mon.usage({ range: '7d', agent: '' }, noInput)), /theo ngày/);
   await mon.dispose();
 });
 
@@ -883,7 +877,6 @@ test('Không đọc thư mục background-run-usage của Orca', async () => {
 });
 
 test('Màn hình ghi số lượt chưa có giá ở từng dòng và hạn mức Codex là của tài khoản chạy gần nhất', async () => {
-  const V = await load('src/ui/system-view.ts', 'view2.mjs');
   const dir = tempDir();
   writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'a.jsonl'), [claudeRow('m1'), claudeRow('m2', { model: 'model-la' })]);
   writeLines(join(dir, 'home', '.codex', 'sessions', 'a.jsonl'), [
@@ -895,11 +888,8 @@ test('Màn hình ghi số lượt chưa có giá ở từng dòng và hạn mứ
   const snap = mon.snapshot('today', noInput);
   assert.match(snap.tightest.label, /chạy gần nhất/);
   assert.match(snap.accounts.find((a) => a.agent === 'codex').note, /chạy gần nhất/);
-  const html = V.renderSystemTab(
-    { snapshot: snap, error: '', range: 'today', dim: 'agent', warnPct: 75, criticalPct: 90 },
-    { esc: String, tokens: String, money: (n) => `$${n}` }
-  );
-  assert.match(html, /\$[\d.]+, thiếu 1 lượt chưa có giá/);
+  const html = await statsHtml('view2.mjs', mon.usage({ range: 'today', agent: 'claude' }, noInput));
+  assert.match(html, /thiếu 1 lượt chưa có giá/);
   await mon.dispose();
 });
 
@@ -1101,12 +1091,21 @@ test('Worker: bảng số và báo cáo xuất ra dùng số toàn máy; nhịp 
 
 const viewFormat = { esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'), tokens: String, money: (n) => (n === null ? '—' : `$${n}`), en: false };
 
-const monitorHtml = async (name, board, over = {}) => {
-  const M = await load('src/ui/monitor-view.ts', name);
-  return M.renderMonitor({ board, now: NOW, book: M.numbered(M.readBook(null), board.overview.limits), open: new Set(['silent']), speed: null, en: false, ...over }, await uiFormat());
+const statsHtml = async (name, board, over = {}) => {
+  const V = await load('src/ui/stats-view.ts', name);
+  return V.renderStats(board, { metric: 'cost', view: 'total', rank: 'models', sort: 'cost', more: false, source: null, orca: [], ...over }, await uiFormat());
+};
+const turnsHtml = async (name, board, over = {}) => {
+  const V = await load('src/ui/turns-view.ts', name);
+  return V.renderTurns(board, { whole: true, model: '', flag: 'ALL', expanded: null, now: NOW, steps: [], logged: [], ...over }, await uiFormat());
 };
 
-test('Giám sát: tốc độ thiếu thì thay bằng số lượt, ngữ cảnh là của phiên mới nhất, Claude thiếu số thì ghi lý do chứ không vẽ vạch 0%', async () => {
+const monitorHtml = async (name, board, over = {}) => {
+  const M = await load('src/ui/monitor-view.ts', name);
+  return M.renderMonitor({ board, now: NOW, book: M.numbered(M.readBook(null), board.overview.limits), open: new Set(['silent']), shown: M.contextPick(board, NOW, null, ''), pinned: '', error: '', warnPct: 80, dangerPct: 95, en: false, ...over }, await uiFormat());
+};
+
+test('Giám sát: ô thứ tư luôn là số lượt hôm nay, ngữ cảnh là của phiên mới nhất, Claude thiếu số thì ghi lý do chứ không vẽ vạch 0%', async () => {
   const dir = tempDir();
   wholeMachine(dir);
   const mon = await makeMonitor(dir);
@@ -1115,7 +1114,6 @@ test('Giám sát: tốc độ thiếu thì thay bằng số lượt, ngữ cản
   const html = await monitorHtml('view3.mjs', board);
   assert.match(html, /Lượt hôm nay/);
   assert.equal(html.includes('tok/s'), false);
-  assert.match(await monitorHtml('view3.mjs', board, { speed: 104.5 }), /tok\/s/);
   assert.match(html, /gpt-6\.3-astra/);
   const quiet = html.slice(html.indexOf('nguồn chưa có số mới'));
   assert.match(quiet, /Claude<\/dt><dd>[^<]*không thấy tệp hạn mức/);
@@ -1124,26 +1122,26 @@ test('Giám sát: tốc độ thiếu thì thay bằng số lượt, ngữ cản
 });
 
 test('Thống kê và Chi tiết: có bộ lọc agent, thiếu giá thì ghi rõ, chữ lạ bị vô hiệu', async () => {
-  const V = await load('src/ui/usage-view.ts', 'view4.mjs');
   const dir = tempDir();
   wholeMachine(dir);
   writeLines(join(dir, 'home', '.claude', 'projects', 'p', 'xau.jsonl'), [claudeRow('x1', { sessionId: 'xau', cwd: 'C:\\<img src=x>', model: '<b>la</b>' })]);
   const mon = await makeMonitor(dir);
   await mon.refresh();
   const board = mon.usage({ range: '30d', agent: '' }, withProxy);
-  const state = { metric: 'cost', view: 'curve', rank: 'models', sort: 'cost', extraRank: '', extraRankLabel: '' };
-  for (const over of [{}, { metric: 'tokens' }, { view: 'heatmap' }, { rank: 'sessions', sort: 'steps' }]) {
-    const html = V.renderUsageStats(board, { ...state, ...over }, viewFormat);
+  for (const over of [{}, { metric: 'tokens' }, { view: 'heat' }, { view: 'agents' }, { rank: 'sessions', sort: 'turns' }, { rank: 'folders', more: true }]) {
+    const html = await statsHtml('view4.mjs', board, over);
+    parse(html);
     assert.match(html, /id="ql-agent-filter"/);
-    assert.match(html, /Tất cả agent/);
+    assert.match(html, /Mọi agent/);
     assert.match(html, /chưa có giá/);
     assert.match(html, /không bị trừ số tiền này/);
     assert.equal(/<img|<b>la/.test(html), false);
     assert.equal(/NaN|undefined/.test(html), false);
   }
-  const list = V.renderUsageTurns(board, { search: 'codex', flag: 'ALL', expanded: null, timing: new Map() }, viewFormat);
-  assert.equal((list.match(/class="step-row"/g) || []).length, 1);
-  assert.match(list, /chưa có số/);
+  const list = await turnsHtml('view4b.mjs', board);
+  parse(list);
+  assert.equal((list.match(/<tr class="turn/g) || []).length, board.turns.length);
+  assert.equal(/<img|<b>la|NaN|undefined/.test(list), false);
   await mon.dispose();
 });
 
@@ -1338,11 +1336,11 @@ test('Vạch thời gian: tính từ giờ đặt lại và độ dài cửa s�
 
 test('Trạng thái tài khoản: sắp hết từ 80%, hết 7 ngày là hết, qua giờ đặt lại thì đổi ngay theo đồng hồ', async () => {
   const M = await load('src/ui/monitor-view.ts', 'mview2.mjs');
-  const kind = (limits, now = NOW) => M.statusOf(limits, now).kind;
+  const kind = (limits, now = NOW) => M.statusOf(limits, now, 80).kind;
   assert.equal(kind([H('', 300, 79.9, NOW + HOUR)]), 'ok');
   assert.equal(kind([H('', 300, 80, NOW + HOUR)]), 'low');
   const out = [H('', 300, 0, NOW + HOUR), H('', 10_080, 100, NOW + 47 * HOUR)];
-  assert.deepEqual([M.statusOf(out, NOW).kind, M.statusOf(out, NOW).until], ['out', NOW + 47 * HOUR]);
+  assert.deepEqual([M.statusOf(out, NOW, 80).kind, M.statusOf(out, NOW, 80).until], ['out', NOW + 47 * HOUR]);
   assert.equal(kind(out, NOW + 47 * HOUR), 'renewed');
   assert.equal(kind([H('', 300, 90, NOW + HOUR), H('', 10_080, 20, NOW + 50 * HOUR)], NOW + HOUR), 'ok');
   assert.equal(kind([H('', 300, null, null)]), 'none');
@@ -1360,7 +1358,7 @@ test('Thứ tự tài khoản: đang dùng đứng đầu, dùng được, sắp
     G('', [], { reason: 'không có gì' }),
   ];
   const board = boardOf(groups, { overview: { latest: { agent: 'claude', label: 'Claude Code', session: 's', usage: {}, turn: { ts: NOW, model: 'claude-opus-5-6', dir: '' } } } });
-  const { units, silent } = M.accountUnits(board, NOW);
+  const { units, silent } = M.accountUnits(board, NOW, 80);
   assert.deepEqual(units.map((u) => [u.group.id, u.pool]), [['dung', ''], ['agy', 'Claude & GPT'], ['duoc', ''], ['sap', ''], ['agy', 'Gemini'], ['het-truoc', ''], ['het-sau', '']]);
   assert.equal(units[0].active, true);
   assert.equal(units.find((u) => u.group.id === 'duoc').status.kind, 'ok');
@@ -1386,10 +1384,10 @@ test('Giám sát mới: chữ lạ bị vô hiệu ở mọi chỗ, một dòng 
   const latest = { agent: 'claude', label: bad, session: bad, usage: {}, turn: { ts: NOW - 1_000, model: bad, dir: `C:\\${bad}`, input: 10, cacheRead: 300_000, cacheWrite: 5, output: 7, contextLimit: 1_000_000 } };
   const board = boardOf(
     [G(bad, [H('', 300, 81, NOW + 11 * 60_000), H(bad, 10_080, 5, NOW + 50 * HOUR), { ...H('', 10_080, null, null), reason: bad }]), G('b', [H('', 10_080, 100, NOW + 47 * HOUR, NOW - 3 * HOUR)]), G('c', [], { label: bad, reason: bad })],
-    { overview: { latest, active: [{ agent: bad, label: bad, session: bad, dir: bad, model: bad, lastTs: NOW - 120_000 }] } }
+    { overview: { latest, active: [{ agent: bad, label: bad, session: bad, dir: bad, model: bad, lastTs: NOW - 120_000, turns: [] }] } }
   );
   const book = { order: {}, names: { [`claude|${bad}`]: '<b>x</b>' } };
-  const view = { board, now: NOW, book, open: new Set([`claude|${bad}|`, 'silent']), speed: null, en: false };
+  const view = { board, now: NOW, book, open: new Set([`claude|${bad}|`, 'silent']), shown: M.contextPick(board, NOW, null, ''), pinned: '', error: '', warnPct: 80, dangerPct: 95, en: false };
   const html = M.renderMonitor(view, await uiFormat());
   assert.equal(/<img|<b>x/.test(html), false);
   assert.match(html, /&lt;b&gt;x&lt;\/b&gt;/);
@@ -1434,7 +1432,8 @@ test('Bảng số: có phiên chạy trong 10 phút, cache theo ngày, và tài 
   assert.equal(before.lastScan, null);
   await mon.refresh();
   const { overview } = mon.usage({ range: '30d', agent: 'codex' }, noInput);
-  assert.deepEqual(overview.active, [{ agent: 'claude', label: 'Claude Code', session: 'ses-moi', dir: 'C:\\Users\\nguoi-dung\\.orca\\bots\\lead', model: 'claude-haiku-5-5', lastTs: NOW - 2 * 60_000 }]);
+  assert.deepEqual(overview.active.map(({ turns, ...s }) => s), [{ agent: 'claude', label: 'Claude Code', session: 'ses-moi', dir: 'C:\\Users\\nguoi-dung\\.orca\\bots\\lead', model: 'claude-haiku-5-5', lastTs: NOW - 2 * 60_000 }]);
+  assert.deepEqual(overview.active[0].turns.map((t) => [t.model, t.ts]), [['claude-haiku-5-5', NOW - 2 * 60_000], ['claude-opus-5-6', NOW - 9 * 60_000]]);
   assert.equal(overview.weekCache.length, overview.weekKeys.length);
   assert.equal(overview.weekCache.at(-1).toFixed(2), '76.34');
   assert.equal(overview.weekCache[0], null);
@@ -1484,4 +1483,353 @@ test('Tự làm mới: có hạn mức ngay khi bật, bảng mở thì quét 15
   await settle();
   assert.ok(scans - closed <= 1);
   await mon.dispose();
+});
+
+test('Ngữ cảnh phiên: giữ phiên đang hiện tới khi im 2 phút, giữ đúng model khi agent phụ chen vào, bấm chọn thì theo phiên đó', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview7.mjs');
+  const turn = (session, model, ago) => ({ id: `${session}${model}${ago}`, agent: 'claude', session, model, dir: '', ts: NOW - ago, input: 1, cacheRead: 2, cacheWrite: 3, output: 4, contextLimit: null });
+  const session = (id, turns) => ({ agent: 'claude', label: 'Claude Code', session: id, dir: '', model: turns[0].model, lastTs: turns[0].ts, turns });
+  const at = (active) => boardOf([], { overview: { active, latest: { agent: 'claude', label: 'Claude Code', session: active[0].session, usage: {}, turn: active[0].turns[0] } } });
+  const shown = (board, now, held, pinned = '') => {
+    const p = M.contextPick(board, now, held, pinned);
+    return [p.turn.session, p.turn.model];
+  };
+  const first = M.contextPick(at([session('a', [turn('a', 'opus', 5_000)])]), NOW, null, '');
+  assert.deepEqual([first.key, first.turn.model], ['claude|a', 'opus']);
+  const both = at([session('b', [turn('b', 'opus', 1_000)]), session('a', [turn('a', 'sonnet', 3_000), turn('a', 'opus', 60_000)])]);
+  assert.deepEqual(shown(both, NOW, null), ['b', 'opus']);
+  assert.deepEqual(shown(both, NOW, first), ['a', 'opus']);
+  assert.deepEqual(shown(both, NOW + 59_000, first), ['a', 'opus']);
+  assert.deepEqual(shown(both, NOW + 61_000, first), ['a', 'sonnet']);
+  assert.deepEqual(shown(both, NOW + 118_000, first), ['b', 'opus']);
+  assert.deepEqual(shown(both, NOW + 300_000, first, 'claude|a'), ['a', 'sonnet']);
+  assert.deepEqual(shown(both, NOW, null, 'claude|khong-con'), ['b', 'opus']);
+  assert.equal(M.contextPick(boardOf([]), NOW, first, ''), null);
+  const html = M.renderMonitor({ board: both, now: NOW, book: M.readBook(null), open: new Set(), shown: M.contextPick(both, NOW, first, 'claude|a'), pinned: 'claude|a', error: '', warnPct: 80, dangerPct: 95, en: false }, await uiFormat());
+  assert.match(html, /data-action="pin-session" data-id="claude\|a" aria-pressed="true"/);
+  assert.match(html, /data-action="pin-session" data-id="claude\|b" aria-pressed="false"/);
+});
+
+test('Cửa sổ đã hết: số ghi quá 24 giờ vẫn giữ tới giờ hồi, cửa sổ khác vẫn theo luật 24 giờ', async () => {
+  const dir = tempDir();
+  writeReadings(dir, {
+    [`local|claude|${UUID_A}|weekly`]: reading(10_080, 100, NOW + 30 * HOUR, NOW - 60 * HOUR),
+    [`local|claude|${UUID_A}|session`]: reading(300, 40, NOW - 58 * HOUR, NOW - 60 * HOUR),
+    [`local|claude|${UUID_A}|fableWeekly`]: reading(10_080, 55, NOW + 30 * HOUR, NOW - 60 * HOUR),
+    [`local|claude|${UUID_B}|weekly`]: reading(10_080, 99.9, NOW + 30 * HOUR, NOW - 60 * HOUR),
+    [`local|antigravity|${UUID_A}|gemini-weekly`]: reading(10_080, 100, null, NOW - 60 * HOUR),
+  });
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const board = mon.usage({ range: '7d', agent: '' }, noInput);
+  const [a, b] = board.overview.limits.filter((g) => g.agent === 'claude');
+  assert.deepEqual(a.limits.map((l) => [l.pool, l.windowMinutes, l.usedPct]), [['', 300, null], ['', 10_080, 100], ['Fable', 10_080, null]]);
+  assert.deepEqual([b.limits, limitGroups(mon, 'antigravity')[0].limits], [[], []]);
+  const html = await monitorHtml('view8.mjs', board, { open: new Set(['claude|11111111|']) });
+  assert.match(html, /Hết, hồi 18:00 31\/12/);
+  assert.equal(/số từ/.test(html), false);
+  await mon.dispose();
+});
+
+test('Theo thư mục: cộng lại đúng bằng tổng, lượt không ghi thư mục có tên riêng', async () => {
+  const dir = tempDir();
+  wholeMachine(dir);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const board = mon.usage({ range: '30d', agent: '' }, withProxy);
+  assert.equal(board.folders.reduce((n, r) => n + r.tokens, 0), board.totals.tokens);
+  assert.equal(board.folders.reduce((n, r) => n + r.turns, 0), board.totals.turns);
+  assert.ok(board.folders.some((r) => r.label === 'C:\\Users\\nguoi-dung\\.orca\\bots\\lead'));
+  assert.ok(board.folders.some((r) => r.label === 'Nhật ký không ghi thư mục'));
+  assert.equal(board.hidden.folders, 0);
+  await mon.dispose();
+});
+
+test('Vẽ lại màn hình: ô khác tên không nhận nhầm chữ đã gõ, dòng đổi chỗ vẫn giữ con trỏ', async () => {
+  const { patch } = await load('src/ui/morph.ts', 'morph1.mjs');
+  const root = parse('<div><label>RPM</label><input name="rpm" value=""></div>');
+  root.field('rpm').value = '60';
+  patch(root, parse('<div><label>Ngân sách</label><input name="budget" value=""></div>'));
+  assert.equal(root.field('budget').value, '');
+  assert.equal(root.field('rpm'), null);
+  const list = parse('<ul><li data-key="a"><b>A</b></li><li data-key="b"><input name="ten" value=""></li></ul>');
+  const box = list.field('ten');
+  box.value = 'Máy ở xưởng';
+  box.focus();
+  box.setSelectionRange(3, 5);
+  patch(list, parse('<ul><li data-key="b"><input name="ten" value=""></li><li data-key="a"><b>A</b></li></ul>'));
+  assert.equal(list.field('ten'), box);
+  assert.deepEqual([document.activeElement === box, box.value, box.selectionStart, box.selectionEnd], [true, 'Máy ở xưởng', 3, 5]);
+});
+
+const dashboard = async (over = {}) => {
+  const W = await load('src/orca/worker.ts', 'worker7.mjs');
+  const dir = tempDir();
+  const mock = mockOrca();
+  const rt = await W.createOrcaWorkerRuntime(mock.api, { dataDir: join(dir, 'data'), geminiDir: join(dir, 'g'), nowFn: () => NOW, system: { home: join(dir, 'home'), orcaDir: join(dir, 'orca') } });
+  const { dashboard: d } = await mock.handlers.get('ql_get_dashboard')({ range: '7d' });
+  await rt.dispose();
+  return { ...d, ...over };
+};
+
+test('Hộp gắn API: đổi loại nhà cung cấp thì ô khoá và mọi số đã gõ phải trống', async () => {
+  const { patch } = await load('src/ui/morph.ts', 'morph2.mjs');
+  const { renderModal } = await load('src/ui/modal-view.ts', 'modal.mjs');
+  const d = await dashboard();
+  const preset = { defaultBaseUrl: 'https://api.example.com', keyHint: '', notesVi: '', notesEn: '', supportsAdminUsageApi: true };
+  const at = (kind) => renderModal({ type: 'provider', editing: null, selectedKind: kind }, d, { [kind]: preset });
+  const root = parse(at('openai'));
+  for (const name of ['apiKey', 'adminKey', 'rpmLimit', 'monthlyBudgetUsd']) root.field(name).value = 'da-go';
+  patch(root, parse(at('openai')));
+  assert.equal(root.field('apiKey').value, 'da-go');
+  patch(root, parse(at('anthropic')));
+  assert.equal(root.field('kind').value, 'anthropic');
+  for (const name of ['apiKey', 'adminKey', 'rpmLimit', 'monthlyBudgetUsd']) assert.equal(root.field(name).value, '', name);
+});
+
+test('Cài đặt: gói đang chọn chưa lưu và ngân sách đang gõ không bị lượt làm mới thay mất', async () => {
+  const { patch } = await load('src/ui/morph.ts', 'morph3.mjs');
+  const { renderSettings } = await load('src/ui/settings-view.ts', 'settings.mjs');
+  const d = await dashboard();
+  const f = await uiFormat();
+  const at = (planDraft, scanDurationMs = 5) =>
+    renderSettings({ ...d, scanMeta: { ...d.scanMeta, scanDurationMs } }, { orca: true, planDraft, syncingAll: false, syncingId: null, openEnv: new Set() }, f);
+  const root = parse(at(null));
+  assert.notEqual(d.settings.planPreset, 'custom');
+  assert.equal(root.field('gemini5hBudgetUsd'), null);
+  patch(root, parse(at('custom')));
+  root.field('gemini5hBudgetUsd').value = '37';
+  patch(root, parse(at('custom', 9)));
+  assert.equal(root.field('gemini5hBudgetUsd').value, '37');
+  const chosen = root.field('planPreset').children.filter((o) => o.hasAttribute('selected')).map((o) => o.getAttribute('value'));
+  assert.deepEqual(chosen, ['custom']);
+  for (const name of ['locale', 'currency', 'vndRate', 'alertWarnPct', 'alertCriticalPct', 'autoSyncIntervalSec', 'systemScanIntervalSec']) assert.ok(root.field(name), name);
+});
+
+test('Cài đặt: tên và thông báo lạ của nhà cung cấp bị vô hiệu, khoá chỉ hiện dạng che', async () => {
+  const { renderSettings } = await load('src/ui/settings-view.ts', 'settings2.mjs');
+  const bad = '"><img src=x onerror=1>';
+  const p = {
+    id: bad, name: bad, kind: 'custom', enabled: true, keyMask: 'sk-…9f', hasKey: true, hasAdminKey: false, proxyUrl: bad, monthlyBudgetUsd: 20, rpmLimit: 60, tpmLimit: null, rpdLimit: null,
+    sync: { status: 'error', message: bad, lastSyncedAt: iso(NOW), rateLimits: null },
+    proxyStats: { requestsLastMin: 2, tokensLastMin: 0, requestsToday: 3, tokensToday: 10, costTodayUsd: 0.1, costMonthUsd: 19.5, unpricedMonth: 0 },
+  };
+  const d = await dashboard({ providers: [p] });
+  const html = renderSettings(d, { orca: true, planDraft: null, syncingAll: false, syncingId: null, openEnv: new Set([bad]) }, await uiFormat());
+  parse(html);
+  assert.equal(/<img|NaN|undefined/.test(html), false);
+  assert.match(html, /58\/60/);
+  assert.match(html, /is-danger/);
+  assert.match(html, /sk-…9f/);
+});
+
+test('Bộ chuyển số cho Antigravity: hai tab mới chạy được từ dashboard, không bịa thư mục hay agent', async () => {
+  const { dashBoard } = await load('src/ui/dash-board.ts', 'dash.mjs');
+  const count = { inputTokens: 100, cacheReadTokens: 300, outputTokens: 20, totalTokens: 420, costUsd: 2, cacheSavingsUsd: 1 };
+  const step = (id, over = {}) => ({
+    ...count, id, source: 'local', client: 'antigravity', sessionId: 'p1', sessionTitle: '<b>p</b>', stepIndex: 1, createdAtMs: NOW - HOUR, modelId: 'gemini-3-pro', modelShort: 'g', durationSec: 2, durationEstimated: true, ttftMs: null, tps: 104.4, contextLimit: 1_000_000, anomalies: [], ...over,
+  });
+  const day = (date) => ({ ...count, date, steps: 2 });
+  const d = await dashboard({
+    kpis: { ...count, totalSteps: 3 },
+    models: [{ ...count, modelId: 'gemini-3-pro', steps: 2, unresolvedSteps: 0 }, { ...count, modelId: 'la', steps: 1, unresolvedSteps: 1 }],
+    sessions: [{ ...count, sessionId: 'p1', title: '<b>p</b>', client: 'antigravity', stepCount: 3, unresolvedCostSteps: 1, lastAtMs: NOW }],
+    dailySeries: ['2026-12-28', '2026-12-29', '2026-12-30'].map(day),
+    heatmap90d: ['2026-12-01', '2026-12-30'].map(day),
+    recentSteps: [step('a'), step('b', { source: 'proxy', anomalies: ['ERROR'], errorMessage: '<i>x</i>', costUsd: null })],
+  });
+  const b = dashBoard(d);
+  assert.deepEqual([b.totals.tokens, b.totals.turns, b.totals.unpricedTurns, b.models[1].costUsd], [420, 3, 1, null]);
+  assert.equal(b.heat.days.length, 30);
+  const stats = await statsHtml('view9.mjs', b, { source: 'all' });
+  parse(stats);
+  assert.equal(/Theo agent|Thư mục|Ghi cache|ql-agent-filter|<b>p|NaN|undefined/.test(stats), false);
+  assert.match(stats, /data-action="set-source"/);
+  const view = { whole: false, steps: d.recentSteps, logged: b.turns };
+  const turns = await turnsHtml('view10.mjs', b, { ...view, expanded: 'b' });
+  parse(turns);
+  assert.match(turns, /≈104/);
+  assert.match(turns, /&lt;i&gt;x&lt;\/i&gt;/);
+  assert.equal(/<b>p|<i>x|NaN|undefined/.test(turns), false);
+  assert.equal(((await turnsHtml('view10.mjs', b, { ...view, flag: 'ERROR' })).match(/<tr class="turn/g) || []).length, 1);
+});
+
+test('Đường cong đi qua đúng mọi điểm và không vượt quá số thật ở từng đoạn', async () => {
+  const { smoothPath } = await load('src/ui/charts.ts', 'charts.mjs');
+  const ys = [0, 0, 100, 3, 3, 40, 41, 0, 90, 90, 5];
+  const path = smoothPath(ys.map((y, i) => [i * 100, y]));
+  const n = path.match(/-?[\d.]+/g).map(Number);
+  assert.deepEqual([n[0], n[1]], [0, 0]);
+  for (let i = 0; i < ys.length - 1; i++) {
+    const [, y1, , y2, x3, y3] = n.slice(2 + i * 6, 8 + i * 6);
+    assert.deepEqual([x3, y3], [(i + 1) * 100, ys[i + 1]]);
+    const [low, high] = [Math.min(ys[i], ys[i + 1]), Math.max(ys[i], ys[i + 1])];
+    for (let t = 0; t <= 1; t += 0.05) {
+      const at = (1 - t) ** 3 * ys[i] + 3 * (1 - t) ** 2 * t * y1 + 3 * (1 - t) * t ** 2 * y2 + t ** 3 * ys[i + 1];
+      assert.ok(at >= low - 0.02 && at <= high + 0.02, `đoạn ${i}: ${at}`);
+    }
+  }
+});
+
+test('Biểu đồ: mỗi giờ một điểm rê được, nhãn «Cao nhất» là số thật, chế độ theo agent có chú giải', async () => {
+  const dir = tempDir();
+  wholeMachine(dir);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const board = mon.usage({ range: 'today', agent: '' }, withProxy);
+  const f = await uiFormat();
+  const html = await statsHtml('view11.mjs', board, { metric: 'tokens' });
+  assert.equal((html.match(/class="plot-hit"/g) || []).length, board.keys.length);
+  const perHour = board.keys.map((k) => board.series.filter((c) => c.key === k).reduce((n, c) => n + c.tokens, 0));
+  assert.match(html, new RegExp(`Cao nhất \\d\\dh, ${f.tokens(Math.max(...perHour))}<`));
+  const split = await statsHtml('view11.mjs', board, { metric: 'tokens', view: 'agents' });
+  assert.equal((split.match(/class="plot-line"/g) || []).length, board.agents.filter((a) => board.series.some((c) => c.agent === a.id)).length);
+  assert.match(split, /class="legend"/);
+  await mon.dispose();
+});
+
+test('Chi tiết: cột không có số thì bỏ, lọc theo model và nhãn, chữ lạ trong hàng mở bị vô hiệu', async () => {
+  const bad = '"><img src=x onerror=1>';
+  const turn = (id, over = {}) => ({ id, agent: 'claude', ts: NOW - 60_000, session: bad, dir: bad, model: 'claude-opus-5-6', input: 10, cacheRead: 90, cacheWrite: 0, output: 5, tokens: 105, costUsd: null, savedUsd: null, contextLimit: null, flags: [], ...over });
+  const board = { range: '7d', agent: '', agents: [{ id: 'claude', label: 'Claude Code' }], totals: { turns: 9 }, turns: [turn('1'), turn('2', { model: bad, flags: ['LOW_CACHE'], cacheRead: 0 })] };
+  const html = await turnsHtml('view12.mjs', board, { expanded: '1' });
+  parse(html);
+  assert.equal(/<img|NaN|undefined/.test(html), false);
+  assert.equal(/<th[^>]*>(tok\/s|Tiền)</.test(html), false);
+  assert.match(html, /<th[^>]*>Cache</);
+  assert.match(html, /2 trong 2 lượt mới nhất; cả kỳ có 9 lượt/);
+  const count = (h) => (h.match(/<tr class="turn/g) || []).length;
+  assert.equal(count(await turnsHtml('view12.mjs', board, { flag: 'LOW_CACHE' })), 1);
+  assert.equal(count(await turnsHtml('view12.mjs', board, { model: 'claude-opus-5-6' })), 1);
+  assert.match(await turnsHtml('view12.mjs', { ...board, turns: [turn('1', { costUsd: 1.5 })] }), /<th[^>]*>Tiền</);
+});
+
+test('Tên agent trùng thuộc tính có sẵn của JavaScript không làm hỏng bảng', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview8.mjs');
+  const groups = ['constructor', 'toString', 'valueOf'].map((agent) => G('aaa', [H('', 300, 10, NOW + HOUR)], { agent, label: agent }));
+  const book = M.numbered(M.readBook(null), groups);
+  assert.deepEqual(groups.map((g) => M.accountName(g, book, false)), ['constructor 1', 'toString 1', 'valueOf 1']);
+  assert.match(await monitorHtml('mview8.mjs', boardOf(groups)), /constructor 1/);
+});
+
+test('Ngưỡng cảnh báo lấy theo Cài đặt, ước tính Antigravity chỉ ẩn khi chính Antigravity có số đo thật', async () => {
+  const M = await load('src/ui/monitor-view.ts', 'mview9.mjs');
+  const one = [H('', 300, 60, NOW + HOUR)];
+  assert.deepEqual([M.statusOf(one, NOW, 80).kind, M.statusOf(one, NOW, 50).kind], ['ok', 'low']);
+  const agy = (l) => boardOf([G('x', one), G('y', [l], { agent: 'antigravity' })]);
+  assert.equal(M.measuresLimit(boardOf([G('x', one)]), 'antigravity', NOW), false);
+  assert.equal(M.measuresLimit(agy(H('Gemini', 300, null, null)), 'antigravity', NOW), false);
+  assert.equal(M.measuresLimit(agy(H('Gemini', 300, 12, NOW + HOUR)), 'antigravity', NOW), true);
+  assert.equal(M.measuresLimit(null, 'antigravity', NOW), false);
+});
+
+test('Tuổi của số hạn mức tính theo lần ghi mới nhất của cả tài khoản', async () => {
+  const both = [H('', 300, 81, NOW + HOUR, NOW - 60_000), H('', 10_080, 85, NOW + 50 * HOUR, NOW - 5 * HOUR)];
+  assert.equal(/số từ|cũ 5/.test(await monitorHtml('mview10.mjs', boardOf([G('a', both)]))), false);
+  assert.match(await monitorHtml('mview10.mjs', boardOf([G('a', [both[1]])])), /số từ 5 giờ trước/);
+});
+
+test('Đọc lại hạn mức mỗi 60 giây dù tệp không đổi, và lỗi ở nơi nhận tin chỉ ghi log', async (t) => {
+  const dir = tempDir();
+  writeReadings(dir, { [`local|claude|${UUID_A}|weekly`]: reading(10_080, 40, NOW + 100 * HOUR, NOW - 24 * HOUR + 90_000) });
+  let now = NOW;
+  const logs = [];
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const mon = await makeMonitor(dir, { now: () => now, scanIntervalSec: () => 0, log: (m) => logs.push(m) });
+  const left = () => limitGroups(mon, 'claude')[0].limits.length;
+  assert.equal(left(), 1);
+  let thrown = 0;
+  mon.start(() => {
+    thrown++;
+    throw new Error('nơi nhận hỏng');
+  });
+  now = NOW + 120_000;
+  t.mock.timers.tick(5_000);
+  await until(() => thrown > 0);
+  await settle();
+  assert.equal(left(), 0);
+  assert.ok(logs.some((l) => /nơi nhận hỏng/.test(l)));
+  await mon.dispose();
+});
+
+test('Đang chạy: xét đủ 10 phút, phiên thưa lượt không bị phiên dày lượt che mất', async () => {
+  const dir = tempDir();
+  const root = join(dir, 'home', '.claude', 'projects', 'p');
+  writeLines(join(root, 'thua.jsonl'), [claudeRow('t1', { sessionId: 'ses-thua', timestamp: iso(NOW - 9 * 60_000) })]);
+  writeLines(join(root, 'day.jsonl'), Array.from({ length: 200 }, (_, i) => claudeRow(`d${i}`, { sessionId: 'ses-day', timestamp: iso(NOW - i * 1_000) })));
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  assert.deepEqual(mon.usage({ range: '7d', agent: '' }, noInput).overview.active.map((s) => s.session), ['ses-day', 'ses-thua']);
+  await mon.dispose();
+});
+
+test('Có lượt mới thì chỉ hỏi lại số của hôm nay, lượt cũ bị sửa thì tính lại hết, kết quả luôn khớp bảng dựng từ đầu', async () => {
+  const dir = tempDir();
+  const file = join(dir, 'home', '.claude', 'projects', 'p', 'ses-1.jsonl');
+  const old = claudeRow('cu', { timestamp: iso(NOW - 72 * HOUR) });
+  const base = [old, claudeRow('m1')];
+  writeLines(file, base);
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  const ask = { range: '7d', agent: '' };
+  mon.usage(ask, noInput);
+  const asked = [];
+  const query = mon.store.query.bind(mon.store);
+  mon.store.query = (from, ...rest) => (asked.push(from), query(from, ...rest));
+  const midnight = new Date(NOW);
+  midnight.setHours(0, 0, 0, 0);
+  const same = async (label) => {
+    const fresh = await makeMonitor(dir, { dataDir: join(dir, `moi-${label}`) });
+    await fresh.refresh();
+    const pick = ({ totals, series, heat, models, sessions, folders, overview }) => ({ totals, series, heat, models, sessions, folders, today: overview.today });
+    const sorted = (b) => JSON.stringify(pick(b), (k, v) => (Array.isArray(v) ? [...v].sort((x, y) => JSON.stringify(x).localeCompare(JSON.stringify(y))) : v));
+    assert.equal(sorted(mon.usage(ask, noInput)), sorted(fresh.usage(ask, noInput)), label);
+    await fresh.dispose();
+  };
+  writeLines(file, [...base, claudeRow('m2')]);
+  await mon.refresh();
+  assert.equal(mon.usage(ask, noInput).totals.turns, 3);
+  assert.deepEqual(asked, [midnight.getTime()]);
+  await same('them');
+  asked.length = 0;
+  writeLines(file, [...base, claudeRow('m2'), claudeRow('cu', { usage: { input_tokens: 9e6, output_tokens: 9e6 } })]);
+  await mon.refresh();
+  mon.usage(ask, noInput);
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0] < midnight.getTime());
+  await same('sua-cu');
+  await mon.dispose();
+});
+
+test('OpenCode không ghi gì thì không mở lại cơ sở dữ liệu của nó, kể cả sau khi khởi động lại', async (t) => {
+  const dir = tempDir();
+  const share = join(dir, 'home', '.local', 'share', 'opencode');
+  mkdirSync(share, { recursive: true });
+  const db = new DatabaseSync(join(share, 'opencode.db'));
+  db.exec('pragma journal_mode=wal');
+  db.exec('create table message (id text primary key, session_id text, time_created integer, data text)');
+  const add = (id) =>
+    db.prepare('insert into message values (?,?,?,?)').run(id, 'oc-1', NOW - HOUR, JSON.stringify({ role: 'assistant', modelID: 'gpt-x', tokens: { input: 1, output: 2, cache: { read: 0, write: 0 } } }));
+  add('o1');
+  let opened = 0;
+  const { exec } = DatabaseSync.prototype;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (/query_only/.test(sql)) opened++;
+    return exec.call(this, sql);
+  });
+  const first = await makeMonitor(dir);
+  await first.refresh();
+  await first.refresh();
+  assert.equal(opened, 1);
+  await first.dispose();
+  const mon = await makeMonitor(dir);
+  await mon.refresh();
+  assert.equal(opened, 1);
+  assert.equal(mon.usage({ range: 'today', agent: 'opencode' }, noInput).totals.turns, 1);
+  add('o2');
+  await mon.refresh();
+  assert.equal(opened, 2);
+  assert.equal(mon.usage({ range: 'today', agent: 'opencode' }, noInput).totals.turns, 2);
+  await mon.dispose();
+  db.close();
 });

@@ -177,7 +177,7 @@ export function createHostBridge(): QuotaLensHostBridge {
   }
 
   // Default: Antigravity MCP Apps host (@modelcontextprotocol/ext-apps)
-  const app = new App({ name: 'QuotaLens', version: '1.2.1' }, {});
+  const app = new App({ name: 'QuotaLens', version: '1.3.0' }, {});
   let canSendMessage = false;
 
   const applyMcpHostContext = (ctx: ReturnType<App['getHostContext']>): void => {

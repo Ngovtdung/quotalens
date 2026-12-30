@@ -36,6 +36,8 @@ const LIVE_SCAN_SEC = 15;
 const WATCH_SEC = 40;
 const QUIET_TICKS = 12;
 const ACTIVE_MS = 10 * 60_000;
+const MAX_RECENT = 100_000;
+const LIMITS_REREAD_MS = 60_000;
 const MAX_ACTIVE = 8;
 const DEFAULT_SCAN_SEC = 300;
 const MAX_ROWS = 40;
@@ -220,6 +222,9 @@ function sumUsage(entries: Placed[]): UsageTotals {
   return total;
 }
 
+const folderRows = (entries: Placed[]): GroupRow[] =>
+  groupBy(entries, (p) => p.dir.toLowerCase(), (p) => ({ label: p.dir || 'Nhật ký không ghi thư mục', sub: '' }));
+
 function topRows(rows: GroupRow[]): GroupRow[] {
   const keep = new Set<GroupRow>();
   for (const by of ['tokens', 'costUsd', 'turns'] as const) {
@@ -249,6 +254,7 @@ export class SystemMonitor {
   private idleSec = 0;
   private watchSec = 0;
   private quietTicks = 0;
+  private limitsReadAt = 0;
   private limitsMark = '';
   private limitsDoubt = false;
   private cached: { rev: number; at: number; rows: UsageRow[] } | null = null;
@@ -297,7 +303,7 @@ export class SystemMonitor {
       this.idleSec = 0;
       void this.refresh().then((changed) => {
         this.idleSec = 0;
-        this.onTick?.(changed || force);
+        this.report(changed || force);
       });
       return;
     }
@@ -305,16 +311,26 @@ export class SystemMonitor {
       this.quietTicks = changed ? 0 : this.quietTicks + 1;
       if (!changed && this.quietTicks < QUIET_TICKS) return;
       this.quietTicks = 0;
-      if (this.store.isOpen) this.onTick?.(changed);
+      if (this.store.isOpen) this.report(changed);
     });
+  }
+
+  private report(changed: boolean): void {
+    try {
+      this.onTick?.(changed);
+    } catch (err) {
+      this.options.log?.(`system tick: ${err instanceof Error ? err.message : 'lỗi'}`);
+    }
   }
 
   private async readLimits(force = false): Promise<boolean> {
     try {
       const st = lstatSync(join(this.orcaDir, 'orca-usage-readings.json'), { throwIfNoEntry: false });
       const mark = st ? `${st.mtimeMs}|${st.size}` : '';
-      if (!force && !this.limitsDoubt && mark === this.limitsMark) return false;
-      const got = await orcaReadings(this.orcaDir).collect(this.now());
+      const now = this.now();
+      if (!force && !this.limitsDoubt && mark === this.limitsMark && now - this.limitsReadAt < LIMITS_REREAD_MS) return false;
+      this.limitsReadAt = now;
+      const got = await orcaReadings(this.orcaDir).collect(now);
       const held = this.extraLimits.get(ORCA_READINGS) || [];
       this.limitsMark = mark;
       this.limitsDoubt = Boolean(got.problem) && held.length > 0 && !this.limitsDoubt;
@@ -441,9 +457,15 @@ export class SystemMonitor {
     const now = this.now();
     const rev = this.store.revision;
     const hit = this.cached;
-    if (!hit || hit.rev !== rev || now - hit.at >= 10 * 60_000 || dayStart(now) !== dayStart(hit.at)) {
+    const today = dayStart(now);
+    const stale = !hit || now - hit.at >= 10 * 60_000 || today !== dayStart(hit.at);
+    if (stale || hit.rev !== rev) {
       const marks = RANGES.slice(0, -1).map((r) => this.rangeStart(r));
-      this.cached = { rev, at: now, rows: this.store.query(this.rangeStart('all'), now + 60_000, marks) };
+      const until = now + 60_000;
+      const onlyToday = this.store.takeOldestTouched() >= today && !stale;
+      this.cached = onlyToday
+        ? { rev, at: hit.at, rows: [...hit.rows.filter((r) => r.slot > 0), ...this.store.query(today, until, marks)] }
+        : { rev, at: now, rows: this.store.query(this.rangeStart('all'), until, marks) };
     }
     const last = RANGES.indexOf(range);
     return this.cached!.rows.filter((r) => r.slot <= last);
@@ -526,7 +548,7 @@ export class SystemMonitor {
       model: groupBy(entries, (p) => p.model, (p) => ({ label: p.model, sub: name(p) })),
       bot: groupBy(entries, (p) => botOf(p.dir), (p) => ({ label: botOf(p.dir) || 'Không phải bot', sub: '' })),
       session: this.sessionRows(entries),
-      workspace: groupBy(entries, (p) => p.dir.toLowerCase(), (p) => ({ label: p.dir || 'Nhật ký không ghi thư mục', sub: '' })),
+      workspace: folderRows(entries),
     };
     const dims = Object.keys(groups) as GroupDim[];
     const perDim = <T>(read: (dim: GroupDim) => T) => Object.fromEntries(dims.map((dim) => [dim, read(dim)])) as Record<GroupDim, T>;
@@ -571,10 +593,11 @@ export class SystemMonitor {
     const picked = own(entries(ask.range));
     const models = groupBy(picked, (p) => p.model, (p) => ({ label: p.model, sub: agentLabel(p.agent) }));
     const sessions = this.sessionRows(picked);
+    const folders = folderRows(picked);
     const today = dayKey(now);
     const windowed = entries('all');
     const seen = new Set<string>(windowed.map((p) => p.agent));
-    const [newest] = this.turns('all', '', 1, proxied, dirs);
+    const [newest] = this.turns(this.rangeStart('all'), '', 1, proxied, dirs);
     return {
       generatedAt: now,
       range: ask.range,
@@ -589,8 +612,13 @@ export class SystemMonitor {
       heat: { days: dayKeys(this.rangeStart('all'), now), cells: cellsBy(own(windowed), (p) => p.day) },
       models: topRows(models),
       sessions: topRows(sessions),
-      hidden: { models: Math.max(0, models.length - MAX_ROWS), sessions: Math.max(0, sessions.length - MAX_ROWS) },
-      turns: this.turns(ask.range, ask.agent, MAX_TURNS, proxied, dirs),
+      folders: topRows(folders),
+      hidden: {
+        models: Math.max(0, models.length - MAX_ROWS),
+        sessions: Math.max(0, sessions.length - MAX_ROWS),
+        folders: Math.max(0, folders.length - MAX_ROWS),
+      },
+      turns: this.turns(this.rangeStart(ask.range), ask.agent, MAX_TURNS, proxied, dirs),
       overview: {
         today: sumUsage(entries('today')),
         week: sumUsage(entries('7d')),
@@ -622,16 +650,16 @@ export class SystemMonitor {
   private activeSessions(proxied: UsageStepRecord[], dirs: Map<string, string>): ActiveSession[] {
     const since = this.now() - ACTIVE_MS;
     const seen = new Map<string, ActiveSession>();
-    for (const r of this.turns('all', '', MAX_TURNS, proxied, dirs)) {
+    for (const r of this.turns(since, '', MAX_RECENT, proxied, dirs)) {
       const key = `${r.agent}|${r.session}`;
-      if (r.ts < since || seen.has(key)) continue;
-      seen.set(key, { agent: r.agent, label: agentLabel(r.agent), session: r.session, dir: r.dir, model: r.model, lastTs: r.ts });
+      const known = seen.get(key);
+      if (!known) seen.set(key, { agent: r.agent, label: agentLabel(r.agent), session: r.session, dir: r.dir, model: r.model, lastTs: r.ts, turns: [r] });
+      else if (!known.turns.some((t) => t.model === r.model)) known.turns.push(r);
     }
     return [...seen.values()].slice(0, MAX_ACTIVE);
   }
 
-  private turns(range: RangeId, agent: string, limit: number, proxied: UsageStepRecord[], dirs: Map<string, string>): TurnRow[] {
-    const from = this.rangeStart(range);
+  private turns(from: number, agent: string, limit: number, proxied: UsageStepRecord[], dirs: Map<string, string>): TurnRow[] {
     const row = (id: string, at: Pick<Placed, 'agent' | 'session' | 'model'>, u: UsageTotals): TurnRow => {
       const contextTokens = u.input + u.cacheRead + u.cacheWrite;
       const listedLimit = resolveModelPricing(at.model, u.lastTs).pricing?.contextLimit || null;

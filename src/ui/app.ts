@@ -1,20 +1,15 @@
 import type { ProviderPresetMeta } from '../shared/pricing-catalog.js';
 import type {
-  AnomalyCode,
   CurrencyCode,
   DashboardPayload,
   LocaleId,
   ProviderKind,
-  ProviderPublicConfig,
-  QuotaPoolStatus,
   RangeId,
   SourceFilter,
 } from '../shared/types.js';
-import {
-  renderHeatmap90dHtml,
-  renderSparklineSvg,
-  renderTrendAreaChartSvg,
-} from './charts.js';
+import { renderSparklineSvg } from './charts.js';
+import { dashBoard } from './dash-board.js';
+import { esc, numberFormat, type NumberFormat } from './format.js';
 import { createHostBridge } from './host-bridge.js';
 import {
   fmtRelativeResetLocalized,
@@ -24,28 +19,26 @@ import {
 } from './i18n.js';
 import { icon, providerMonogram } from './icons.js';
 import type { UsageBoard } from '../system/types.js';
-import { numberFormat, type NumberFormat } from './format.js';
+import { formatPoolTitle, renderModal, type ModalState } from './modal-view.js';
 import {
+  contextPick,
   freshness,
-  latestSession,
+  measuresLimit,
   numbered,
   readBook,
   renamed,
   renderMonitor,
+  sessionTitle,
   type AccountBook,
+  type ContextPick,
+  type MonitorFormat,
 } from './monitor-view.js';
-import { morph } from './morph.js';
-import {
-  agentFilter,
-  rangeFilter,
-  renderUsageStats,
-  renderUsageTurns,
-  type UsageFormat,
-} from './usage-view.js';
+import { patch } from './morph.js';
+import { renderSettings, spendText } from './settings-view.js';
+import { renderStats, type StatsState } from './stats-view.js';
+import { renderTurns, type TurnsState } from './turns-view.js';
 
 type UiTabId = 'overview' | 'analytics' | 'steps' | 'settings';
-type RankTabId = 'models' | 'sessions' | 'orca';
-type RankSortId = 'tokens' | 'cost' | 'tps' | 'steps';
 
 interface AppState {
   dashboard: DashboardPayload | null;
@@ -53,12 +46,9 @@ interface AppState {
   activeTab: UiTabId;
   range: RangeId;
   sourceFilter: SourceFilter;
-  chartMetric: 'cost' | 'tokens';
-  trendView: 'auto' | 'curve' | 'heatmap';
-  analyticsRankTab: RankTabId;
-  analyticsSort: RankSortId;
-  stepSearch: string;
-  stepAnomaly: 'ALL' | AnomalyCode;
+  stats: Pick<StatsState, 'metric' | 'view' | 'rank' | 'sort' | 'more'>;
+  stepModel: string;
+  stepFlag: TurnsState['flag'];
   expandedStepId: string | null;
   expandedEnvIds: Set<string>;
   showEmptyPools: boolean;
@@ -71,10 +61,10 @@ interface AppState {
   book: AccountBook;
   open: Set<string>;
   usage: { board: UsageBoard | null; error: string; agent: string };
-  modal:
-    | null
-    | { type: 'calibrate'; pool: QuotaPoolStatus }
-    | { type: 'provider'; editing: ProviderPublicConfig | null; selectedKind: ProviderKind };
+  held: ContextPick | null;
+  pinned: string;
+  planDraft: string | null;
+  modal: ModalState | null;
 }
 
 const state: AppState = {
@@ -83,12 +73,9 @@ const state: AppState = {
   activeTab: 'overview',
   range: '7d',
   sourceFilter: 'all',
-  chartMetric: 'cost',
-  trendView: 'auto',
-  analyticsRankTab: 'models',
-  analyticsSort: 'tokens',
-  stepSearch: '',
-  stepAnomaly: 'ALL',
+  stats: { metric: 'cost', view: 'total', rank: 'models', sort: 'tokens', more: false },
+  stepModel: '',
+  stepFlag: 'ALL',
   expandedStepId: null,
   expandedEnvIds: new Set<string>(),
   showEmptyPools: false,
@@ -101,6 +88,9 @@ const state: AppState = {
   book: readBook(null),
   open: new Set<string>(),
   usage: { board: null, error: '', agent: '' },
+  held: null,
+  pinned: '',
+  planDraft: null,
   modal: null,
 };
 
@@ -118,15 +108,6 @@ function getLocale(): LocaleId {
 
 function getDict(): I18nDict {
   return t(getLocale());
-}
-
-function esc(v: unknown): string {
-  return String(v ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 function showToast(msg: string): void {
@@ -176,17 +157,6 @@ async function copyText(text: string, label: string): Promise<void> {
   }
 }
 
-function buildProviderEnvSnippet(p: ProviderPublicConfig): string {
-  if (p.kind === 'anthropic') {
-    return `ANTHROPIC_BASE_URL=${p.proxyUrl}\nANTHROPIC_API_KEY=quotalens-managed`;
-  }
-  if (p.kind === 'gemini') {
-    const base = p.proxyUrl.replace(/\/v1beta\/?$/i, '');
-    return `GOOGLE_GEMINI_BASE_URL=${base}\nGEMINI_API_KEY=quotalens-managed`;
-  }
-  return `OPENAI_BASE_URL=${p.proxyUrl}\nOPENAI_API_KEY=quotalens-managed`;
-}
-
 function numbers(d: DashboardPayload | null = state.dashboard): NumberFormat {
   const currency: CurrencyCode = d?.settings.currency || 'USD';
   return numberFormat({ en: d?.settings.locale === 'en', currency, rate: d?.settings.fxRates?.[currency] || 1 });
@@ -194,22 +164,6 @@ function numbers(d: DashboardPayload | null = state.dashboard): NumberFormat {
 
 const fmtTokens = (n: number): string => numbers().tokens(n);
 const fmtMoney = (usd: number | null | undefined, d: DashboardPayload | null = state.dashboard): string => numbers(d).money(usd);
-
-function fmtTimeShort(iso: string): string {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return '—';
-  const dt = new Date(ms);
-  const hh = String(dt.getHours()).padStart(2, '0');
-  const mm = String(dt.getMinutes()).padStart(2, '0');
-  const dd = String(dt.getDate()).padStart(2, '0');
-  const mo = String(dt.getMonth() + 1).padStart(2, '0');
-  return `${dd}/${mo} ${hh}:${mm}`;
-}
-
-function formatPoolTitle(pool: QuotaPoolStatus, tr: I18nDict): string {
-  const win = pool.windowType === '5h' ? tr.quota5hLabel : tr.quotaWeeklyLabel;
-  return `${win} (${pool.family})`;
-}
 
 async function callServer(
   name: string,
@@ -315,7 +269,7 @@ function startLive(): void {
   }, 1000);
 }
 
-function usageFormat(): UsageFormat & NumberFormat {
+function usageFormat(): MonitorFormat {
   return { esc, ...numbers() };
 }
 
@@ -323,10 +277,10 @@ function usageProblem(): string {
   if (bridge.host !== 'orca') return '';
   const en = getLocale() === 'en';
   if (state.usage.error && state.usage.board) {
-    return `<div class="sys-note">${en ? 'Last refresh failed' : 'Lần tải gần nhất bị lỗi'} (${esc(state.usage.error)}), ${en ? 'showing older figures' : 'đang hiện số cũ hơn'}.</div>`;
+    return `<p class="note is-danger" data-key="stale" role="status">${en ? 'Last refresh failed' : 'Lần tải gần nhất bị lỗi'} (${esc(state.usage.error)}), ${en ? 'showing older figures' : 'đang hiện số cũ hơn'}.</p>`;
   }
   if (!state.usage.error) return '';
-  return `<div class="alert-strip is-warning"><span class="alert-strip-title">${en ? 'No machine-wide figures' : 'Không lấy được số toàn máy'}: ${esc(state.usage.error)}. ${en ? 'Figures below cover Antigravity and proxied API only.' : 'Số bên dưới chỉ gồm Antigravity và API qua proxy.'}</span></div>`;
+  return `<div class="alert-strip is-warning" data-key="no-usage"><span class="alert-strip-title">${en ? 'No machine-wide figures' : 'Không lấy được số toàn máy'}: ${esc(state.usage.error)}. ${en ? 'Figures below cover Antigravity and proxied API only.' : 'Số bên dưới chỉ gồm Antigravity và API qua proxy.'}</span></div>`;
 }
 
 function waitingForUsage(): boolean {
@@ -336,7 +290,7 @@ function waitingForUsage(): boolean {
 }
 
 const waitingNote = () =>
-  `<div class="view-stack"><section class="panel"><div class="sys-note" role="status">${getLocale() === 'en' ? 'Reading figures' : 'Đang đọc số liệu'}</div></section></div>`;
+  `<div class="mon" data-key="waiting"><section class="panel mon-reading" role="status"><span class="ql-spinner" aria-hidden="true"></span>${getLocale() === 'en' ? 'Reading figures' : 'Đang đọc số liệu'}</section></div>`;
 
 async function refreshDashboard(): Promise<void> {
   state.busy = true;
@@ -358,7 +312,7 @@ function renderTopDeck(d: DashboardPayload): string {
   const tr = t(locale);
   const orca = bridge.host === 'orca';
   const now = Date.now();
-  const latest = orca ? latestSession(state.usage.board, now) : d.latestSession ? { name: d.latestSession.title, agent: '', live: false } : null;
+  const latest = orca ? sessionTitle(state.usage.board, state.held, now) : d.latestSession ? { name: d.latestSession.title, agent: '', live: false } : null;
   const fresh = orca ? freshness({ board: state.usage.board, error: state.usage.error, now, shownSince, en: locale === 'en' }) : null;
   const tabs: Array<[UiTabId, string, Parameters<typeof icon>[0]]> = [
     ['overview', tr.tabOverview, 'activity'],
@@ -392,26 +346,20 @@ function renderTopDeck(d: DashboardPayload): string {
 // Tab 1: Overview (modeled on context.png + widget-quota.png + widget-bento-metrics.png)
 // ---------------------------------------------------------------------------
 function shownAlerts(d: DashboardPayload): DashboardPayload['alerts'] {
-  return bridge.host === 'orca' && state.usage.board ? d.alerts.filter((a) => !a.id.startsWith('pool:')) : d.alerts;
+  const real = bridge.host === 'orca' && measuresLimit(state.usage.board, 'antigravity', Date.now());
+  return real ? d.alerts.filter((a) => !a.id.startsWith('pool:')) : d.alerts;
 }
 
 function renderAlerts(d: DashboardPayload): string {
-  const alerts = shownAlerts(d);
-  if (!alerts.length) return '';
-  return alerts
+  const guessed = bridge.host === 'orca' ? (d.settings.locale === 'en' ? 'Estimated: ' : 'Ước tính: ') : '';
+  return shownAlerts(d)
     .slice(0, 2)
     .map(
       (a) => `
-      <div class="alert-strip is-${a.severity}">
-        <div class="alert-strip-left">
-          ${icon('alertTriangle', 13)}
-          <span class="alert-strip-title">${esc(a.title)}</span>
-          <span class="alert-strip-detail">${esc(a.detail)}</span>
-          ${bridge.host === 'orca' && a.id.startsWith('pool:') ? `<span class="badge is-warn">${d.settings.locale === 'en' ? 'Estimated' : 'Ước tính'}</span>` : ''}
-        </div>
-        <span class="badge is-${a.severity === 'critical' ? 'danger' : 'warn'}">${esc(a.source)}</span>
-      </div>
-    `
+      <div class="alert-strip is-${a.severity}" data-key="alert-${esc(a.id)}" role="status">
+        ${icon('alertTriangle', 14)}
+        <span><strong>${a.id.startsWith('pool:') ? guessed : ''}${esc(a.title)}</strong> ${esc(a.detail)}</span>
+      </div>`
     )
     .join('');
 }
@@ -581,8 +529,7 @@ function renderQuotaCard(d: DashboardPayload): string {
               <span>${esc(tr.quotaResetPrefix)} <strong>${esc(fmtRelativeResetLocalized(pool.windowResetIso, locale))}</strong> · ${esc(tr.quotaUsedPrefix)} <strong>${pool.usedPct.toFixed(1)}%</strong></span>
               <button
                 class="icon-btn"
-                style="width:20px;height:20px"
-                data-action="open-calibrate"
+                                data-action="open-calibrate"
                 data-pool="${pool.id}"
                 title="${esc(tr.quotaCalibrate)}"
               >${icon('target', 12)}</button>
@@ -628,15 +575,6 @@ function renderQuotaCard(d: DashboardPayload): string {
       </div>
     </section>
   `;
-}
-
-function spendUnknown(p: ProviderPublicConfig): boolean {
-  return typeof p.sync.usageMonthlyUsd !== 'number' && p.proxyStats.costMonthUsd === 0 && p.proxyStats.unpricedMonth > 0;
-}
-
-function spendText(p: ProviderPublicConfig, d: DashboardPayload): string {
-  if (spendUnknown(p)) return d.settings.locale === 'en' ? 'no price yet' : 'chưa có giá';
-  return fmtMoney(p.sync.usageMonthlyUsd ?? p.proxyStats.costMonthUsd, d);
 }
 
 function renderApiGlanceCard(d: DashboardPayload): string {
@@ -685,13 +623,13 @@ function renderApiGlanceCard(d: DashboardPayload): string {
                     typeof p.sync.balanceRaw === 'number' && p.sync.balanceCurrency
                       ? `${p.sync.balanceRaw.toFixed(2)} ${p.sync.balanceCurrency}`
                       : p.monthlyBudgetUsd
-                        ? `${spendText(p, d)} / ${fmtMoney(p.monthlyBudgetUsd, d)}`
+                        ? `${spendText(p, numbers(d))} / ${fmtMoney(p.monthlyBudgetUsd, d)}`
                         : p.sync.tierLabel || translateSyncMessage(p.sync.message, p.sync.status, locale);
 
                   return `
                     <div class="api-glance-row" data-action="switch-tab" data-tab="settings">
                       <div class="api-glance-left">
-                        <span class="prov-monogram" style="background:color-mix(in srgb, ${mg.accent} 18%, transparent); color:${mg.accent}">${esc(mg.code)}</span>
+                        <span class="prov-monogram" style="--tone:${mg.accent}">${esc(mg.code)}</span>
                         <span class="dot-sm ${dotCls}"></span>
                         <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.name)}</strong>
                       </div>
@@ -711,13 +649,24 @@ function renderApiGlanceCard(d: DashboardPayload): string {
 }
 
 function renderOverviewTab(d: DashboardPayload): string {
-  if (bridge.host === 'orca' && (state.usage.board || !state.usage.error)) {
-    const view = { board: state.usage.board, now: Date.now(), book: state.book, open: state.open, speed: d.kpis.meanTps, en: getLocale() === 'en' };
+  if (bridge.host === 'orca') {
+    const { board, error } = state.usage;
+    const view = {
+      board,
+      error,
+      now: Date.now(),
+      book: state.book,
+      open: state.open,
+      shown: contextPick(board, Date.now(), state.held, state.pinned),
+      pinned: state.pinned,
+      warnPct: d.settings.alertWarnPct,
+      dangerPct: d.settings.alertCriticalPct,
+      en: getLocale() === 'en',
+    };
     return renderAlerts(d) + renderMonitor(view, usageFormat());
   }
   return `
-    <div class="view-stack">
-      ${usageProblem()}
+    <div class="view-stack" data-key="overview">
       ${renderAlerts(d)}
       ${renderBentoMetrics(d)}
       ${renderContextCard(d)}
@@ -727,1197 +676,40 @@ function renderOverviewTab(d: DashboardPayload): string {
   `;
 }
 
-// ---------------------------------------------------------------------------
-// Tab 2: APIs & Proxy (clean monogram cards + collapsible Env drawer)
-// ---------------------------------------------------------------------------
-function renderProviderCard(p: ProviderPublicConfig, d: DashboardPayload): string {
-  const locale = d.settings.locale;
-  const tr = t(locale);
-  const mg = providerMonogram(p.kind);
-  const dotCls =
-    p.sync.status === 'ok'
-      ? 'dot-ok'
-      : p.sync.status === 'warning'
-        ? 'dot-warn'
-        : p.sync.status === 'error'
-          ? 'dot-danger'
-          : 'dot-idle';
+const wholeBoard = () => (bridge.host === 'orca' && state.usage.board?.range === state.range ? state.usage.board : null);
 
-  const rl = p.sync.rateLimits;
-  const reqLimit = rl?.limitRequests ?? p.rpmLimit;
-  const reqRem =
-    rl?.remainingRequests !== null && rl?.remainingRequests !== undefined
-      ? rl.remainingRequests
-      : p.rpmLimit !== null
-        ? Math.max(0, p.rpmLimit - p.proxyStats.requestsLastMin)
-        : null;
-
-  const tokLimit = rl?.limitTokens ?? p.tpmLimit;
-  const tokRem =
-    rl?.remainingTokens !== null && rl?.remainingTokens !== undefined
-      ? rl.remainingTokens
-      : p.tpmLimit !== null
-        ? Math.max(0, p.tpmLimit - p.proxyStats.tokensLastMin)
-        : null;
-
-  const spendMonth = p.sync.usageMonthlyUsd ?? p.proxyStats.costMonthUsd;
-  const budgetPct =
-    !spendUnknown(p) && p.monthlyBudgetUsd && p.monthlyBudgetUsd > 0
-      ? Math.min(100, (spendMonth / p.monthlyBudgetUsd) * 100)
-      : null;
-
-  const creditPct =
-    typeof p.sync.balanceUsd === 'number' &&
-    typeof p.sync.creditLimitUsd === 'number' &&
-    p.sync.creditLimitUsd > 0
-      ? Math.min(100, Math.max(0, (p.sync.balanceUsd / p.sync.creditLimitUsd) * 100))
-      : null;
-
-  const isSyncing = state.syncingProviderId === p.id;
-  const envOpen = state.expandedEnvIds.has(p.id);
-  const syncMsg = translateSyncMessage(p.sync.message, p.sync.status, locale);
-  const envSnippet = buildProviderEnvSnippet(p);
-
-  const heroVal =
-    typeof p.sync.balanceRaw === 'number' && p.sync.balanceCurrency
-      ? `${p.sync.balanceRaw.toFixed(2)} ${p.sync.balanceCurrency}`
-      : p.monthlyBudgetUsd
-        ? spendText(p, d)
-        : '';
-
-  const heroSub =
-    typeof p.sync.balanceRaw === 'number' && p.sync.creditLimitUsd
-      ? `/ $${p.sync.creditLimitUsd.toFixed(2)}`
-      : p.monthlyBudgetUsd
-        ? `/ ${fmtMoney(p.monthlyBudgetUsd, d)} (${tr.apiBudgetLabel})`
-        : '';
-
-  const heroTone =
-    budgetPct !== null && budgetPct >= d.settings.alertCriticalPct
-      ? 'is-danger'
-      : budgetPct !== null && budgetPct >= d.settings.alertWarnPct
-        ? 'is-warn'
-        : typeof p.sync.balanceUsd === 'number' && p.sync.balanceUsd <= 0.2
-          ? 'is-danger'
-          : typeof p.sync.balanceUsd === 'number' && p.sync.balanceUsd <= 1
-            ? 'is-warn'
-            : '';
-
-  const barPct = creditPct !== null ? creditPct : budgetPct;
-  const barCls =
-    budgetPct !== null && creditPct === null
-      ? budgetPct >= d.settings.alertCriticalPct
-        ? 'is-critical'
-        : budgetPct >= d.settings.alertWarnPct
-          ? 'is-warn'
-          : ''
-      : '';
-
-  const isAgyActive = Boolean(
-    d.antigravityGateway?.enabled &&
-      (d.antigravityGateway?.activeProviderId === p.id ||
-        (d.antigravityGateway?.isHubMode && p.enabled && p.kind !== 'anthropic'))
-  );
-  const canUseInAgy = Boolean(d.antigravityGateway && !isAgyActive && p.kind !== 'anthropic');
-
-  return `
-    <div class="prov-card">
-      <div class="prov-head">
-        <div class="prov-ident">
-          <span class="prov-monogram" style="background:color-mix(in srgb, ${mg.accent} 18%, transparent); color:${mg.accent}">${esc(mg.code)}</span>
-          <div class="prov-title-block">
-            <div class="prov-name-line">
-              <span class="dot-sm ${dotCls}"></span>
-              <span class="prov-name">${esc(p.name)}</span>
-              ${isAgyActive ? `<span class="badge is-ok">${icon('zap', 10)} ${esc(tr.agyGwActiveBadge)}</span>` : ''}
-              ${p.hasAdminKey ? `<span class="badge is-accent">${esc(tr.apiAdminBadge)}</span>` : ''}
-            </div>
-            <div class="prov-sub">
-              ${esc(syncMsg)}${p.keyMask ? ` · <span class="ql-mono">${esc(p.keyMask)}</span>` : ''}${p.sync.lastSyncedAt ? ` · ${esc(fmtTimeShort(p.sync.lastSyncedAt))}` : ''}
-            </div>
-          </div>
-        </div>
-
-        <div class="prov-actions">
-          <button class="icon-btn" data-action="sync-one" data-id="${esc(p.id)}" title="${esc(tr.syncOne)}" ${isSyncing ? 'disabled' : ''}>
-            ${icon('refresh', 13, isSyncing ? 'is-spinning' : '')}
-          </button>
-          <button class="icon-btn${envOpen ? ' is-active' : ''}" data-action="toggle-env" data-id="${esc(p.id)}" title="${esc(tr.envToggle)}">
-            ${icon('code', 13)}
-          </button>
-          <button class="icon-btn" data-action="edit-provider" data-id="${esc(p.id)}" title="${esc(tr.editApi)}">
-            ${icon('edit', 13)}
-          </button>
-          <button class="icon-btn is-danger" data-action="delete-provider" data-id="${esc(p.id)}" title="${esc(tr.deleteApi)}">
-            ${icon('trash', 13)}
-          </button>
-        </div>
-      </div>
-
-      ${
-        heroVal
-          ? `
-            <div class="prov-hero-row">
-              <div>
-                <span class="prov-hero-val ${heroTone}">${esc(heroVal)}</span>
-                ${heroSub ? `<span class="panel-meta" style="margin-left:5px">${esc(heroSub)}</span>` : ''}
-              </div>
-              <span class="badge">${p.proxyStats.requestsToday} ${esc(tr.proxyReqShort)} · ${esc(fmtMoney(p.proxyStats.costTodayUsd, d))}</span>
-            </div>
-            ${
-              barPct !== null
-                ? `<div class="quota-track" style="height:5px"><div class="quota-fill ${barCls}" style="width:${barPct.toFixed(1)}%"></div></div>`
-                : ''
-            }
-          `
-          : ''
-      }
-
-      <div class="prov-chip-row">
-        ${
-          reqLimit !== null
-            ? `<span class="metric-chip">${esc(tr.apiRpmLabel)} <strong>${reqRem !== null ? reqRem : '—'}/${reqLimit}</strong></span>`
-            : ''
-        }
-        ${
-          tokLimit !== null
-            ? `<span class="metric-chip">${esc(tr.apiTpmLabel)} <strong>${tokRem !== null ? esc(fmtTokens(tokRem)) : '—'}/${esc(fmtTokens(tokLimit))}</strong></span>`
-            : ''
-        }
-        <span class="metric-chip">${esc(tr.apiTodayLabel)} <strong>${p.proxyStats.requestsToday}${p.rpdLimit ? `/${p.rpdLimit}` : ''}</strong> · ${esc(fmtTokens(p.proxyStats.tokensToday))}</span>
-        ${
-          canUseInAgy
-            ? `<button class="btn btn-sm btn-primary" style="margin-left:auto" data-action="use-in-agy" data-id="${esc(p.id)}">${icon('zap', 11)} ${esc(tr.agyGwUseBtn)}</button>`
-            : d.antigravityGateway && p.kind === 'anthropic'
-              ? `<span class="badge" style="margin-left:auto" title="${esc(tr.agyGwAnthropicHint)}">${esc(tr.agyGwAnthropicHint)}</span>`
-              : ''
-        }
-      </div>
-
-      ${
-        envOpen
-          ? `
-            <div class="env-drawer">
-              <pre>${esc(envSnippet)}</pre>
-              <div class="env-drawer-actions">
-                <span class="ql-mono" style="color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px" title="${esc(p.proxyUrl)}">${esc(p.proxyUrl)}</span>
-                <div style="display:inline-flex;gap:5px">
-                  <button class="btn btn-sm" data-action="copy-text" data-text="${esc(p.proxyUrl)}" data-label="${esc(tr.toastCopiedProxy)}">${icon('copy', 11)} ${esc(tr.copyProxyUrl)}</button>
-                  <button class="btn btn-primary btn-sm" data-action="copy-text" data-text="${esc(envSnippet)}" data-label="${esc(tr.toastCopiedEnv)}">${icon('code', 11)} ${esc(tr.copyEnv)}</button>
-                </div>
-              </div>
-            </div>
-          `
-          : ''
-      }
-    </div>
-  `;
-}
-
-function renderApisTab(d: DashboardPayload): string {
-  const tr = t(d.settings.locale);
-  const running = d.proxy.running;
-
-  return `
-    <div class="view-stack">
-      <div class="proxy-bar">
-        <div class="proxy-bar-left">
-          <div class="proxy-bar-title">
-            <span class="dot-sm ${running ? 'dot-ok' : 'dot-idle'}"></span>
-            <span>${esc(tr.proxyTitle)}</span>
-            <span class="badge ${running ? 'is-ok' : ''}">${esc(running ? `${tr.proxyRunning} :${d.proxy.port}` : tr.proxyStopped)}</span>
-          </div>
-          <div class="field-help">${esc(tr.proxyHelp)}</div>
-          ${d.proxy.error ? `<div class="field-help" style="color:var(--metric-danger)">${esc(d.proxy.error)}</div>` : ''}
-        </div>
-
-        <div class="proxy-bar-right">
-          <input id="ql-proxy-port" class="port-input" type="number" min="1024" max="65535" value="${d.proxy.port}" title="${esc(tr.proxyPort)}" />
-          <button
-            type="button"
-            role="switch"
-            aria-checked="${running}"
-            class="ql-switch${running ? ' is-on' : ''}"
-            data-action="toggle-proxy"
-            data-next="${running ? 'off' : 'on'}"
-            title="${esc(running ? tr.proxyRunning : tr.proxyStopped)}"
-          >
-            <span class="ql-switch-thumb"></span>
-          </button>
-        </div>
-      </div>
-
-      ${
-        d.antigravityGateway
-          ? (() => {
-              const gw = d.antigravityGateway!;
-              const activeProv = gw.activeProviderId
-                ? d.providers.find((x) => x.id === gw.activeProviderId)
-                : null;
-              const activeLabel = gw.isHubMode
-                ? tr.agyGwHubLabel
-                : activeProv?.name || gw.activeProviderId || gw.url || 'Custom Gateway';
-              const hubEligibleCount = d.providers.filter((x) => x.enabled && x.kind !== 'anthropic').length;
-              return `
-                <div class="gw-bar${gw.enabled ? ' is-active' : ''}">
-                  <div class="proxy-bar-left">
-                    <div class="proxy-bar-title">
-                      <span class="dot-sm ${gw.enabled ? 'dot-ok' : 'dot-idle'}"></span>
-                      <span>${esc(tr.agyGwTitle)}</span>
-                      ${
-                        gw.enabled
-                          ? `<span class="badge is-ok">${esc(tr.agyGwActive)}: ${esc(activeLabel)}</span>`
-                          : ''
-                      }
-                    </div>
-                    <div class="field-help">${esc(gw.enabled ? tr.agyGwRestartHint : tr.agyGwInactive)}</div>
-                  </div>
-                  <div class="proxy-bar-right">
-                    ${
-                      hubEligibleCount >= 2 && (!gw.enabled || !gw.isHubMode)
-                        ? `<button class="btn btn-sm btn-primary" data-action="use-hub-in-agy">${icon('layers', 11)} ${esc(tr.agyGwHubBtn)}</button>`
-                        : ''
-                    }
-                    ${
-                      gw.enabled
-                        ? `<button class="btn btn-sm" data-action="disable-agy-gateway">${icon('x', 11)} ${esc(tr.agyGwDisableBtn)}</button>`
-                        : ''
-                    }
-                  </div>
-                </div>
-              `;
-            })()
-          : ''
-      }
-
-      <div class="panel-header" style="padding:2px 2px 0">
-        <div class="panel-title">
-          <span>${esc(tr.apisTitle)}</span>
-          <span class="badge">${d.providers.length}</span>
-        </div>
-        <div style="display:inline-flex;gap:5px">
-          ${
-            d.providers.length > 0
-              ? `<button class="btn btn-sm" data-action="sync-all" ${state.syncingAll ? 'disabled' : ''}>${icon('refresh', 11, state.syncingAll ? 'is-spinning' : '')} ${esc(state.syncingAll ? tr.syncing : tr.syncAll)}</button>`
-              : ''
-          }
-          <button class="btn btn-primary btn-sm" data-action="open-add-provider">${icon('plus', 11)} ${esc(tr.addApi)}</button>
-        </div>
-      </div>
-
-      ${
-        d.providers.length === 0
-          ? `
-            <div class="panel">
-              <div class="empty-box">
-                <div class="empty-box-title">${esc(tr.noApisTitle)}</div>
-                <div style="max-width:340px">${esc(tr.noApisDesc)}</div>
-                <button class="btn btn-primary" style="margin-top:6px" data-action="open-add-provider">${icon('plus', 13)} ${esc(tr.addApi)}</button>
-              </div>
-            </div>
-          `
-          : d.providers.map((p) => renderProviderCard(p, d)).join('')
-      }
-    </div>
-  `;
-}
-
-// ---------------------------------------------------------------------------
-// Tab 3: Analytics (exact layout of analytics.png)
-// ---------------------------------------------------------------------------
-function renderAnalyticsTab(d: DashboardPayload): string {
-  const locale = d.settings.locale;
-  const tr = t(locale);
-
-  const ranges: Array<{ id: RangeId; label: string }> = [
-    { id: 'today', label: tr.rangeToday },
-    { id: '7d', label: tr.range7d },
-    { id: '14d', label: tr.range14d },
-    { id: '30d', label: tr.range30d },
-    { id: 'all', label: tr.rangeAll },
-  ];
-  const sources: Array<{ id: SourceFilter; label: string }> = [
-    { id: 'all', label: tr.sourceAll },
-    { id: 'local', label: tr.sourceLocal },
-    { id: 'proxy', label: tr.sourceProxy },
-  ];
-
-  const totTok = Math.max(1, d.kpis.totalTokens);
-  const inPct = (d.kpis.inputTokens / totTok) * 100;
-  const cachePct = (d.kpis.cacheReadTokens / totTok) * 100;
-  const outPct = (d.kpis.outputTokens / totTok) * 100;
-  const cacheHitLabel = d.kpis.cacheHitRate !== null ? `${(d.kpis.cacheHitRate * 100).toFixed(1)}%` : '—';
-
-  const activeTrendView: 'curve' | 'heatmap' =
-    state.trendView === 'auto' ? (d.range === 'all' ? 'heatmap' : 'curve') : state.trendView;
-
-  const trendSvg =
-    activeTrendView === 'curve'
-      ? renderTrendAreaChartSvg(
-          d.dailySeries,
-          state.chartMetric,
-          state.chartMetric === 'cost' ? (v) => fmtMoney(v, d) : fmtTokens,
-          tr
-        )
-      : renderHeatmap90dHtml(
-          d.heatmap90d,
-          (usd) => fmtMoney(usd, d),
-          fmtTokens,
-          locale,
-          tr
-        );
-
-  const hasOrca = Boolean(d.orcaSessions && d.orcaSessions.length > 0);
-  if (state.analyticsRankTab === 'orca' && !hasOrca) {
-    state.analyticsRankTab = 'models';
-  }
-
-  let rankBody = '';
-  if (state.analyticsRankTab === 'models') {
-    const metricVal = (m: DashboardPayload['models'][number]): number => {
-      if (state.analyticsSort === 'cost') return m.costUsd;
-      if (state.analyticsSort === 'tps') return m.meanTps ?? 0;
-      if (state.analyticsSort === 'steps') return m.steps;
-      return m.totalTokens;
-    };
-    const sorted = [...d.models].sort((a, b) => metricVal(b) - metricVal(a));
-    const maxRef = Math.max(...sorted.map((m) => metricVal(m)), 1e-9);
-    const totalMetricSum = Math.max(
-      sorted.reduce((sum, m) => sum + metricVal(m), 0),
-      1e-9
-    );
-    rankBody =
-      sorted.length === 0
-        ? `<div class="empty-inline">${esc(tr.rankEmpty)}</div>`
-        : `<div class="rank-list">${sorted
-            .map((m) => {
-              const curVal = metricVal(m);
-              const barW = curVal > 0 ? Math.max(3, (curVal / maxRef) * 100) : 2;
-              const mt = Math.max(1, m.totalTokens);
-
-              // Highlight primary badge & bar matching the active sort criterion
-              let primaryBadge = '';
-              let barInner = '';
-              if (state.analyticsSort === 'cost') {
-                const share = (m.costUsd / totalMetricSum) * 100;
-                primaryBadge = `<span class="badge is-accent">${share.toFixed(1)}%</span>`;
-                barInner = `<div style="width:100%;background:var(--accent-primary)"></div>`;
-              } else if (state.analyticsSort === 'tps') {
-                primaryBadge = `<span class="badge is-accent">${m.meanTps !== null ? `${m.meanTps} tok/s` : '—'}</span>`;
-                barInner = `<div style="width:100%;background:var(--metric-ok)"></div>`;
-              } else if (state.analyticsSort === 'steps') {
-                const share = (m.steps / totalMetricSum) * 100;
-                primaryBadge = `<span class="badge is-accent">${m.steps} ${esc(tr.rankCalls.toLowerCase())} (${share.toFixed(0)}%)</span>`;
-                barInner = `<div style="width:100%;background:var(--ctx-output)"></div>`;
-              } else {
-                const sharePct = (m.totalTokens / totTok) * 100;
-                primaryBadge = `<span class="badge is-ok">${sharePct.toFixed(1)}%</span>`;
-                barInner = `
-                  <div style="width:${((m.inputTokens / mt) * 100).toFixed(1)}%;background:var(--ctx-input)"></div>
-                  <div style="width:${((m.cacheReadTokens / mt) * 100).toFixed(1)}%;background:var(--ctx-cached)"></div>
-                  <div style="width:${((m.outputTokens / mt) * 100).toFixed(1)}%;background:var(--ctx-output)"></div>
-                `;
-              }
-
-              return `
-                <div class="rank-item">
-                  <div class="rank-top">
-                    <span class="rank-name" title="${esc(m.modelId)}">${esc(m.modelShort)}</span>
-                    <div class="rank-right">
-                      ${primaryBadge}
-                      <span style="color:var(--text-secondary)">${esc(fmtTokens(m.totalTokens))}</span>
-                      <span class="rank-cost">${m.unresolvedSteps === m.steps ? esc(tr.rankUnpriced) : esc(fmtMoney(m.costUsd, d))}</span>
-                    </div>
-                  </div>
-                  <div class="ratio-bar" style="width:${barW.toFixed(1)}%">
-                    ${barInner}
-                  </div>
-                  <div class="rank-meta">
-                    <div class="rank-meta-dots">
-                      <span class="rank-dot-stat"><i class="dot-sm" style="background:var(--ctx-input)"></i>${esc(fmtTokens(m.inputTokens))}</span>
-                      <span class="rank-dot-stat"><i class="dot-sm" style="background:var(--ctx-cached)"></i>${esc(fmtTokens(m.cacheReadTokens))}</span>
-                      <span class="rank-dot-stat"><i class="dot-sm" style="background:var(--ctx-output)"></i>${esc(fmtTokens(m.outputTokens))}</span>
-                      ${m.meanTps !== null ? `<span>${m.meanTps} tok/s</span>` : ''}
-                    </div>
-                    <span>${esc(tr.rankCalls)} ${m.steps}</span>
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}</div>`;
-  } else if (state.analyticsRankTab === 'sessions') {
-    const sessVal = (s: DashboardPayload['sessions'][number]): number => {
-      if (state.analyticsSort === 'cost') return s.costUsd;
-      if (state.analyticsSort === 'tps') return s.meanTps ?? 0;
-      if (state.analyticsSort === 'steps') return s.stepCount;
-      return s.totalTokens;
-    };
-    const sorted = [...d.sessions].sort((a, b) => sessVal(b) - sessVal(a));
-    const maxRef = Math.max(...sorted.map((s) => sessVal(s)), 1e-9);
-    const barColor =
-      state.analyticsSort === 'tps'
-        ? 'var(--metric-ok)'
-        : state.analyticsSort === 'steps'
-          ? 'var(--ctx-output)'
-          : 'var(--accent-primary)';
-    rankBody =
-      sorted.length === 0
-        ? `<div class="empty-inline">${esc(tr.rankEmpty)}</div>`
-        : `<div class="rank-list">${sorted
-            .slice(0, 15)
-            .map((s) => {
-              const curVal = sessVal(s);
-              const barW = curVal > 0 ? Math.max(3, (curVal / maxRef) * 100) : 2;
-              const sortBadge =
-                state.analyticsSort === 'tps'
-                  ? `<span class="badge is-accent">${s.meanTps !== null ? `${s.meanTps} tok/s` : '—'}</span>`
-                  : state.analyticsSort === 'steps'
-                    ? `<span class="badge is-accent">${s.stepCount} ${esc(tr.rankCalls.toLowerCase())}</span>`
-                    : '';
-              return `
-                <div class="rank-item">
-                  <div class="rank-top">
-                    <span class="rank-name" title="${esc(s.title)}">${esc(s.title)}</span>
-                    <div class="rank-right">
-                      ${sortBadge}
-                      <span style="color:var(--text-secondary)">${esc(fmtTokens(s.totalTokens))}</span>
-                      <span class="rank-cost">${esc(fmtMoney(s.costUsd, d))}</span>
-                    </div>
-                  </div>
-                  <div class="ratio-bar" style="width:${barW.toFixed(1)}%">
-                    <div style="width:100%;background:${barColor}"></div>
-                  </div>
-                  <div class="rank-meta">
-                    <span>${esc(s.latestModelShort)} · ${esc(s.client)} · ${esc(fmtTimeShort(s.lastAt))}${s.meanTps !== null ? ` · ${s.meanTps} tok/s` : ''}</span>
-                    <span>${esc(tr.rankCalls)} ${s.stepCount}</span>
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}</div>`;
-  } else {
-    const list = d.orcaSessions || [];
-    rankBody =
-      list.length === 0
-        ? `<div class="empty-inline">${esc(tr.rankEmpty)}</div>`
-        : `<div class="rank-list">${list
-            .slice(0, 15)
-            .map(
-              (os) => `
-              <div class="rank-item">
-                <div class="rank-top">
-                  <span class="rank-name">${esc(os.title)}</span>
-                  <div class="rank-right">
-                    <span class="badge is-accent">${esc(os.agent)}</span>
-                    ${os.totalTokens !== undefined ? `<span>${esc(fmtTokens(os.totalTokens))}</span>` : ''}
-                  </div>
-                </div>
-                <div class="rank-meta">
-                  <span>${esc(os.workspace || '—')}${os.branch ? ` (${esc(os.branch)})` : ''}</span>
-                  <span>${os.lastAt ? esc(fmtTimeShort(os.lastAt)) : '—'}</span>
-                </div>
-              </div>
-            `
-            )
-            .join('')}</div>`;
-  }
-
+function renderStatsTab(d: DashboardPayload): string {
   if (waitingForUsage()) return waitingNote();
-  const board = bridge.host === 'orca' ? state.usage.board : null;
-  if (board && !waitingForUsage() && board.range === state.range) {
-    const stats = renderUsageStats(
-      board,
-      {
-        metric: state.chartMetric,
-        view: state.trendView === 'heatmap' ? 'heatmap' : 'curve',
-        rank: state.analyticsRankTab,
-        sort: state.analyticsSort,
-        extraRank: rankBody,
-        extraRankLabel: hasOrca ? `${tr.rankOrca} (${d.orcaSessions!.length})` : '',
-      },
-      usageFormat()
-    );
-    return usageProblem() + stats;
-  }
-
-  return `
-    <div class="view-stack">
-      ${usageProblem()}
-      <section class="panel">
-        <div class="analytics-toolbar">
-          <div class="seg-track">
-            ${ranges
-              .map(
-                (r) =>
-                  `<button class="seg-btn${state.range === r.id ? ' is-active' : ''}" data-action="set-range" data-range="${r.id}">${esc(r.label)}</button>`
-              )
-              .join('')}
-          </div>
-          <div style="display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap">
-            <div class="seg-track">
-              ${sources
-                .map(
-                  (s) =>
-                    `<button class="seg-btn${state.sourceFilter === s.id ? ' is-active' : ''}" data-action="set-source" data-source="${s.id}">${esc(s.label)}</button>`
-                )
-                .join('')}
-            </div>
-            <button class="mini-pill-btn" data-action="export" data-format="markdown" title="Markdown">${icon('download', 10)} ${esc(tr.exportMd)}</button>
-            <button class="mini-pill-btn" data-action="export" data-format="csv" title="CSV">${esc(tr.exportCsv)}</button>
-            <button class="mini-pill-btn" data-action="export" data-format="json" title="JSON">${esc(tr.exportJson)}</button>
-          </div>
-        </div>
-
-        <div class="analytics-kpi-grid">
-          <div class="ak-item">
-            <span class="ak-label">${esc(tr.summaryTotalTok)}</span>
-            <div class="ak-val-row">
-              <span class="ak-val">${esc(fmtTokens(d.kpis.totalTokens))}</span>
-              <span class="ak-sub">${d.kpis.totalSteps} ${esc(tr.summaryCalls)}</span>
-            </div>
-          </div>
-          <div class="ak-item">
-            <span class="ak-label">${esc(tr.summaryEstCost)}</span>
-            <div class="ak-val-row">
-              <span class="ak-val is-accent">${esc(fmtMoney(d.kpis.costUsd, d))}</span>
-            </div>
-          </div>
-          <div class="ak-item">
-            <span class="ak-label"><i class="dot-sm" style="background:var(--ctx-cached)"></i>${esc(tr.summaryCacheHit)}</span>
-            <div class="ak-val-row">
-              <span class="ak-val is-accent">${esc(cacheHitLabel)}</span>
-              <span class="ak-sub">${esc(tr.summaryCacheSaved)} ${esc(fmtMoney(d.kpis.cacheSavingsUsd, d))}</span>
-            </div>
-          </div>
-
-          <div class="ak-item">
-            <span class="ak-label"><i class="dot-sm" style="background:var(--ctx-input)"></i>${esc(tr.summaryInputNew)}</span>
-            <div class="ak-val-row">
-              <span class="ak-val">${esc(fmtTokens(d.kpis.inputTokens))}</span>
-              <span class="ak-sub">${inPct.toFixed(1)}%</span>
-            </div>
-          </div>
-          <div class="ak-item">
-            <span class="ak-label"><i class="dot-sm" style="background:var(--ctx-cached)"></i>${esc(tr.summaryCacheRead)}</span>
-            <div class="ak-val-row">
-              <span class="ak-val">${esc(fmtTokens(d.kpis.cacheReadTokens))}</span>
-              <span class="ak-sub">${cachePct.toFixed(1)}%</span>
-            </div>
-          </div>
-          <div class="ak-item">
-            <span class="ak-label"><i class="dot-sm" style="background:var(--ctx-output)"></i>${esc(tr.summaryOutput)}</span>
-            <div class="ak-val-row">
-              <span class="ak-val">${esc(fmtTokens(d.kpis.outputTokens))}</span>
-              <span class="ak-sub">${outPct.toFixed(1)}%</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="ratio-bar">
-          <div style="width:${inPct.toFixed(2)}%;background:var(--ctx-input)"></div>
-          <div style="width:${cachePct.toFixed(2)}%;background:var(--ctx-cached)"></div>
-          <div style="width:${outPct.toFixed(2)}%;background:var(--ctx-output)"></div>
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header" style="flex-wrap:wrap">
-          <div class="panel-title">
-            <span>${esc(activeTrendView === 'curve' ? tr.trendTitle : tr.heatmapTitle)}</span>
-            <span class="badge">${esc(activeTrendView === 'curve' ? d.range : '90d')}</span>
-          </div>
-          <div style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">
-            <div class="seg-track">
-              <button class="seg-btn${activeTrendView === 'curve' ? ' is-active' : ''}" data-action="set-trend-view" data-view="curve">${esc(tr.trendViewCurve)}</button>
-              <button class="seg-btn${activeTrendView === 'heatmap' ? ' is-active' : ''}" data-action="set-trend-view" data-view="heatmap">${esc(tr.trendViewHeatmap)}</button>
-            </div>
-            ${
-              activeTrendView === 'curve'
-                ? `
-                  <div class="seg-track">
-                    <button class="seg-btn${state.chartMetric === 'cost' ? ' is-active' : ''}" data-action="set-chart-metric" data-metric="cost">${esc(tr.trendMetricCost)}</button>
-                    <button class="seg-btn${state.chartMetric === 'tokens' ? ' is-active' : ''}" data-action="set-chart-metric" data-metric="tokens">${esc(tr.trendMetricTokens)}</button>
-                  </div>
-                `
-                : ''
-            }
-          </div>
-        </div>
-        ${trendSvg}
-      </section>
-
-      <section class="panel">
-        <div class="analytics-toolbar">
-          <div class="seg-track">
-            <button class="seg-btn${state.analyticsRankTab === 'models' ? ' is-active' : ''}" data-action="set-rank-tab" data-rank-tab="models">${esc(tr.rankModels)} (${d.models.length})</button>
-            <button class="seg-btn${state.analyticsRankTab === 'sessions' ? ' is-active' : ''}" data-action="set-rank-tab" data-rank-tab="sessions">${esc(tr.rankSessions)} (${d.sessions.length})</button>
-            ${
-              hasOrca
-                ? `<button class="seg-btn${state.analyticsRankTab === 'orca' ? ' is-active' : ''}" data-action="set-rank-tab" data-rank-tab="orca">${esc(tr.rankOrca)} (${d.orcaSessions!.length})</button>`
-                : ''
-            }
-          </div>
-          ${
-            state.analyticsRankTab !== 'orca'
-              ? `
-                <div class="seg-track">
-                  <button class="seg-btn${state.analyticsSort === 'tokens' ? ' is-active' : ''}" data-action="set-rank-sort" data-sort="tokens">${esc(tr.sortTokens)}</button>
-                  <button class="seg-btn${state.analyticsSort === 'cost' ? ' is-active' : ''}" data-action="set-rank-sort" data-sort="cost">${esc(tr.sortCost)}</button>
-                  <button class="seg-btn${state.analyticsSort === 'tps' ? ' is-active' : ''}" data-action="set-rank-sort" data-sort="tps">${esc(tr.sortTps)}</button>
-                  <button class="seg-btn${state.analyticsSort === 'steps' ? ' is-active' : ''}" data-action="set-rank-sort" data-sort="steps">${esc(tr.sortSteps)}</button>
-                </div>
-              `
-              : ''
-          }
-        </div>
-        ${rankBody}
-      </section>
-    </div>
-  `;
+  const board = wholeBoard();
+  const view = { ...state.stats, source: board ? null : state.sourceFilter, orca: d.orcaSessions || [] };
+  return usageProblem() + renderStats(board || dashBoard(d), view, usageFormat());
 }
 
-// ---------------------------------------------------------------------------
-// Tab 4: Steps Timeline (zero horizontal scroll!)
-// ---------------------------------------------------------------------------
-function renderStepsTab(d: DashboardPayload): string {
-  const tr = t(d.settings.locale);
-  const q = state.stepSearch.trim().toLowerCase();
-  const filtered = d.recentSteps.filter((s) => {
-    if (state.stepAnomaly !== 'ALL' && !s.anomalies.includes(state.stepAnomaly)) return false;
-    if (q) {
-      const hay = `${s.modelId} ${s.modelShort} ${s.sessionTitle} ${s.client} ${s.source}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  const filters: Array<{ id: 'ALL' | AnomalyCode; label: string }> = [
-    { id: 'ALL', label: tr.anomalyAll },
-    { id: 'ERROR', label: tr.anomalyError },
-    { id: 'LOW_CACHE', label: tr.anomalyLowCache },
-    { id: 'HIGH_CONTEXT', label: tr.anomalyHighCtx },
-    { id: 'COMPACTION', label: tr.anomalyCompaction },
-    { id: 'HIGH_COST', label: tr.anomalyHighCost },
-  ];
-
+function renderTurnsTab(d: DashboardPayload): string {
   if (waitingForUsage()) return waitingNote();
-  const f = usageFormat();
-  const board = bridge.host === 'orca' && state.usage.board?.range === state.range ? state.usage.board : null;
-  const logOnly = state.stepAnomaly === 'ERROR' || state.stepAnomaly === 'COMPACTION';
-  const turnsHtml =
-    board && !logOnly
-      ? renderUsageTurns(
-          board,
-          {
-            search: state.stepSearch,
-            flag: state.stepAnomaly,
-            expanded: state.expandedStepId,
-            timing: new Map(d.recentSteps.map((s) => [s.source === 'local' ? `${s.sessionId}:${s.stepIndex}` : s.id, s])),
-          },
-          f
-        )
-      : '';
-  const stepNote = !board
-    ? ''
-    : logOnly
-      ? f.en
-        ? 'Errors and compactions are only recorded by Antigravity and proxied API.'
-        : 'Lỗi và điểm nén chỉ có ở nhật ký Antigravity và API qua proxy.'
-      : f.en
-        ? `Latest ${board.turns.length} of ${board.totals.turns.toLocaleString('en-US')} turns. Speed is only available for Antigravity and proxied API.`
-        : `${board.turns.length} lượt mới nhất trong ${board.totals.turns.toLocaleString('vi-VN')} lượt. Tốc độ chỉ có ở Antigravity và API qua proxy.`;
-
-  return `
-    <div class="view-stack">
-      ${usageProblem()}
-      <div class="panel">
-        ${board ? `<div class="analytics-toolbar">${rangeFilter(state.range, f)}${agentFilter(board, f)}</div><div class="sys-note">${stepNote}</div>` : ''}
-        <div class="step-toolbar">
-          <input
-            id="ql-step-search"
-            class="ql-input"
-            placeholder="${esc(tr.searchStepsPlaceholder)}"
-            value="${esc(state.stepSearch)}"
-          />
-          <div class="chip-scroll">
-            ${filters
-              .map(
-                (f) =>
-                  `<button class="filter-chip${state.stepAnomaly === f.id ? ' is-active' : ''}" data-action="set-anomaly" data-anomaly="${f.id}">${esc(f.label)}</button>`
-              )
-              .join('')}
-          </div>
-        </div>
-
-        <div class="step-list">
-          ${
-            turnsHtml
-              ? turnsHtml
-              : filtered.length === 0 || (board && !logOnly)
-              ? `<div class="empty-inline">${esc(tr.stepsEmpty)}</div>`
-              : filtered
-                  .map((s) => {
-                    const isExp = state.expandedStepId === s.id;
-                    const badges = s.anomalies
-                      .map(
-                        (a) =>
-                          `<span class="badge ${a === 'ERROR' || a === 'HIGH_COST' ? 'is-danger' : 'is-warn'}">${esc(a)}</span>`
-                      )
-                      .join('');
-                    return `
-                      <div class="step-row" data-action="toggle-step" data-step-id="${esc(s.id)}">
-                        <div class="step-row-top">
-                          <div class="step-row-left">
-                            <span class="step-model">${esc(s.modelShort)}</span>
-                            <span class="badge">${esc(s.source === 'proxy' ? s.client : tr.stepLocal)}</span>
-                            ${badges}
-                          </div>
-                          <div class="step-row-right">
-                            <strong>${esc(fmtMoney(s.costUsd, d))}</strong>
-                            <span style="color:var(--text-muted);font-size:10.5px">${esc(fmtTimeShort(s.createdAt))}</span>
-                          </div>
-                        </div>
-                        <div class="step-row-sub">
-                          <span>Ctx ${esc(fmtTokens(s.contextTokens))} · Out ${esc(fmtTokens(s.outputTokens))} · Cache ${s.cacheHitRate !== null ? `${(s.cacheHitRate * 100).toFixed(0)}%` : '—'}</span>
-                          <span>${s.tps !== null ? `${s.tps}${s.durationEstimated ? '~' : ''} tok/s` : '—'}</span>
-                        </div>
-                        ${
-                          isExp
-                            ? `
-                              <div class="step-detail-box">
-                                <div><span class="k">${esc(tr.stepSession)}</span>${esc(s.sessionTitle)}</div>
-                                <div><span class="k">${esc(tr.stepModelId)}</span><span class="ql-mono">${esc(s.modelId)}</span></div>
-                                <div><span class="k">${esc(tr.stepNewIn)}</span>${s.inputTokens.toLocaleString()}</div>
-                                <div><span class="k">${esc(tr.stepCacheRead)}</span>${s.cacheReadTokens.toLocaleString()}</div>
-                                <div><span class="k">${esc(tr.stepOutThink)}</span>${s.outputTokens.toLocaleString()} / ${s.thinkingEstTokens.toLocaleString()}</div>
-                                <div><span class="k">${esc(tr.stepDuration)}</span>${s.durationSec !== null ? `${s.durationSec}s${s.durationEstimated ? ` ${tr.stepEstSuffix}` : ''}` : '—'}${s.ttftMs !== null ? ` · TTFT ${s.ttftMs}ms` : ''}</div>
-                                <div><span class="k">${esc(tr.stepSaved)}</span>${esc(fmtMoney(s.cacheSavingsUsd, d))}</div>
-                                <div><span class="k">${esc(tr.stepContextPct)}</span>${s.contextPct !== null ? `${s.contextPct}%` : '—'}</div>
-                              </div>
-                              ${s.errorMessage ? `<div style="margin-top:4px;font-size:11px;color:var(--metric-danger)">${esc(tr.stepErrorLabel)}: ${esc(s.errorMessage)}</div>` : ''}
-                            `
-                            : ''
-                        }
-                      </div>
-                    `;
-                  })
-                  .join('')
-          }
-        </div>
-      </div>
-    </div>
-  `;
+  const board = wholeBoard();
+  const logged = dashBoard(d);
+  const view = {
+    whole: board !== null,
+    model: state.stepModel,
+    flag: state.stepFlag,
+    expanded: state.expandedStepId,
+    now: Date.now(),
+    steps: d.recentSteps,
+    logged: logged.turns,
+  };
+  return usageProblem() + renderTurns(board || logged, view, usageFormat());
 }
 
-// ---------------------------------------------------------------------------
-// Tab 5: Settings (integrated right into TopLongPillNav like Controls tab!)
-// ---------------------------------------------------------------------------
 function renderSettingsTab(d: DashboardPayload): string {
-  const tr = t(d.settings.locale);
-  const s = d.settings;
-  const isCustomPlan = s.planPreset === 'custom';
-
-  return `
-    <form id="ql-settings-form" class="view-stack">
-      <section class="panel">
-        <div class="panel-header">
-          <div class="panel-title"><span>${esc(tr.settingsGeneralTitle)}</span></div>
-        </div>
-        <div class="form-grid">
-          <div class="field">
-            <label>${esc(tr.settingsLanguage)}</label>
-            <select class="ql-select" name="locale">
-              <option value="vi" ${s.locale === 'vi' ? 'selected' : ''}>Tiếng Việt</option>
-              <option value="en" ${s.locale === 'en' ? 'selected' : ''}>English</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>${esc(tr.settingsCurrency)}</label>
-            <select class="ql-select" name="currency">
-              ${(['USD', 'VND', 'EUR', 'JPY', 'CNY', 'GBP'] as CurrencyCode[])
-                .map((c) => `<option value="${c}" ${s.currency === c ? 'selected' : ''}>${c}</option>`)
-                .join('')}
-            </select>
-          </div>
-          <div class="field is-full">
-            <label>${esc(tr.settingsVndRate)}</label>
-            <input class="ql-input" type="number" name="vndRate" min="1000" step="50" value="${s.fxRates.VND || 25450}" />
-          </div>
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header">
-          <div class="panel-title"><span>${esc(tr.settingsQuotaTitle)}</span></div>
-        </div>
-        <div class="form-grid">
-          <div class="field is-full">
-            <label>${esc(tr.settingsPlanPreset)}</label>
-            <select class="ql-select" name="planPreset" id="ql-plan-preset">
-              ${d.planPresets
-                .map(
-                  (p) =>
-                    `<option value="${esc(p.id)}" ${s.planPreset === p.id ? 'selected' : ''}>${esc(p.label)}</option>`
-                )
-                .join('')}
-            </select>
-          </div>
-          ${
-            isCustomPlan
-              ? `
-                <div class="field">
-                  <label>${esc(tr.settingsCustomG5h)}</label>
-                  <input class="ql-input" type="number" min="0" step="1" name="gemini5hBudgetUsd" value="${s.customBudgets.gemini5hBudgetUsd}" />
-                </div>
-                <div class="field">
-                  <label>${esc(tr.settingsCustomG7d)}</label>
-                  <input class="ql-input" type="number" min="0" step="1" name="geminiWeeklyBudgetUsd" value="${s.customBudgets.geminiWeeklyBudgetUsd}" />
-                </div>
-                <div class="field">
-                  <label>${esc(tr.settingsCustom3p5h)}</label>
-                  <input class="ql-input" type="number" min="0" step="1" name="thirdParty5hBudgetUsd" value="${s.customBudgets.thirdParty5hBudgetUsd}" />
-                </div>
-                <div class="field">
-                  <label>${esc(tr.settingsCustom3p7d)}</label>
-                  <input class="ql-input" type="number" min="0" step="1" name="thirdPartyWeeklyBudgetUsd" value="${s.customBudgets.thirdPartyWeeklyBudgetUsd}" />
-                </div>
-              `
-              : ''
-          }
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header">
-          <div class="panel-title"><span>${esc(tr.settingsAlertsTitle)}</span></div>
-        </div>
-        <div class="form-grid">
-          <div class="field">
-            <label>${esc(tr.settingsWarnPct)}</label>
-            <input class="ql-input" type="number" name="alertWarnPct" min="10" max="95" value="${s.alertWarnPct}" />
-          </div>
-          <div class="field">
-            <label>${esc(tr.settingsCritPct)}</label>
-            <input class="ql-input" type="number" name="alertCriticalPct" min="15" max="100" value="${s.alertCriticalPct}" />
-          </div>
-          <div class="field is-full">
-            <label>${esc(tr.settingsAutoSync)}</label>
-            <select class="ql-select" name="autoSyncIntervalSec">
-              <option value="0" ${s.autoSyncIntervalSec === 0 ? 'selected' : ''}>${esc(tr.syncManual)}</option>
-              <option value="60" ${s.autoSyncIntervalSec === 60 ? 'selected' : ''}>${esc(tr.sync1m)}</option>
-              <option value="300" ${s.autoSyncIntervalSec === 300 ? 'selected' : ''}>${esc(tr.sync5m)}</option>
-              <option value="900" ${s.autoSyncIntervalSec === 900 ? 'selected' : ''}>${esc(tr.sync15m)}</option>
-              <option value="1800" ${s.autoSyncIntervalSec === 1800 ? 'selected' : ''}>${esc(tr.sync30m)}</option>
-            </select>
-          </div>
-          ${
-            bridge.host === 'orca'
-              ? `<div class="field is-full">
-            <label for="ql-system-scan">${esc(tr.settingsSystemScan)}</label>
-            <select class="ql-select" id="ql-system-scan" name="systemScanIntervalSec">
-              ${[...new Set([0, 60, 300, 900, 1800, s.systemScanIntervalSec])]
-                .sort((x, y) => x - y)
-                .map((sec) => `<option value="${sec}" ${s.systemScanIntervalSec === sec ? 'selected' : ''}>${sec === 0 ? esc(tr.scanOff) : `${sec / 60} ${esc(tr.scanMinutes)}`}</option>`)
-                .join('')}
-            </select>
-          </div>`
-              : ''
-          }
-        </div>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px">
-          <span class="field-help">${esc(tr.settingsScanInfo)}: ${d.scanMeta.transcriptFiles} transcripts (${d.scanMeta.scanDurationMs}ms)</span>
-          <button type="submit" class="btn btn-primary">${icon('check', 13)} ${esc(tr.saveChanges)}</button>
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header">
-          <div class="panel-title">
-            ${icon('shield', 13)}
-            <span>${esc(tr.settingsSecurityTitle)}</span>
-          </div>
-        </div>
-        <div class="sec-list">
-          ${d.securityPosture
-            .map(
-              (item) => `
-            <div class="sec-item">
-              ${icon('check', 13)}
-              <div>
-                <strong>${esc(item.label)}</strong>
-                <div class="field-help">${esc(item.detail)}</div>
-              </div>
-            </div>
-          `
-            )
-            .join('')}
-        </div>
-      </section>
-    </form>
-  `;
-}
-
-// ---------------------------------------------------------------------------
-// Modals (Calibrate Pool & Add/Edit API Provider)
-// ---------------------------------------------------------------------------
-function renderModal(d: DashboardPayload): string {
-  if (!state.modal) return '';
-  const locale = d.settings.locale;
-  const tr = t(locale);
-
-  if (state.modal.type === 'calibrate') {
-    const pool = state.modal.pool;
-    const defaultMins = Math.max(
-      1,
-      Math.round((Date.parse(pool.windowResetIso) - Date.now()) / 60_000)
-    );
-    return `
-      <div class="modal-backdrop" data-action="close-modal-backdrop">
-        <div class="modal-card" role="dialog" aria-modal="true">
-          <div class="modal-head">
-            <h3 class="modal-title">${esc(tr.calibrateTitle)}: ${esc(formatPoolTitle(pool, tr))}</h3>
-            <button class="icon-btn" data-action="close-modal">${icon('x', 14)}</button>
-          </div>
-          <p class="field-help" style="margin:0">${esc(tr.calibrateHint)}</p>
-          <form id="ql-calibrate-form" style="display:flex;flex-direction:column;gap:10px">
-            <input type="hidden" name="poolId" value="${pool.id}" />
-            <div class="form-grid">
-              <div class="field">
-                <label>${esc(tr.calibrateRemPct)}</label>
-                <input class="ql-input" type="number" name="remainingPct" min="0" max="100" step="0.5" value="${pool.remainingPct}" required />
-              </div>
-              <div class="field">
-                <label>${esc(tr.calibrateResetMins)}</label>
-                <input class="ql-input" type="number" name="resetInMinutes" min="1" max="10080" value="${Math.min(10080, defaultMins)}" required />
-              </div>
-            </div>
-            <div class="modal-foot">
-              ${
-                pool.calibrated
-                  ? `<button type="button" class="btn btn-danger" data-action="clear-calibration" data-pool="${pool.id}">${esc(tr.calibrateClear)}</button>`
-                  : ''
-              }
-              <button type="button" class="btn" data-action="close-modal">${esc(tr.cancel)}</button>
-              <button type="submit" class="btn btn-primary">${esc(tr.calibrateSave)}</button>
-            </div>
-          </form>
-        </div>
-      </div>
-    `;
-  }
-
-  const editing = state.modal.editing;
-  const kind = state.modal.selectedKind;
-  const preset = state.providerPresets?.[kind];
-  const allKinds: ProviderKind[] = [
-    'custom',
-    'openrouter',
-    'openai',
-    'deepseek',
-    'groq',
-    'gemini',
-    'anthropic',
-  ];
-  const supportsAgyGw = Boolean(d.antigravityGateway && kind !== 'anthropic');
-  const existingDefaultModel =
-    editing && d.antigravityGateway?.activeProviderId === editing.id
-      ? d.antigravityGateway.defaultModelId || ''
-      : '';
-  const hasAdvancedValues = Boolean(
-    editing &&
-      (editing.monthlyBudgetUsd ||
-        editing.rpmLimit ||
-        editing.tpmLimit ||
-        editing.rpdLimit ||
-        editing.customBalancePath ||
-        editing.allowLocalhost ||
-        existingDefaultModel)
-  );
-
-  return `
-    <div class="modal-backdrop" data-action="close-modal-backdrop">
-      <div class="modal-card" role="dialog" aria-modal="true">
-        <div class="modal-head">
-          <h3 class="modal-title">${esc(editing ? tr.provModalEdit : tr.provModalAdd)}</h3>
-          <button class="icon-btn" data-action="close-modal">${icon('x', 14)}</button>
-        </div>
-        <form id="ql-provider-form" style="display:flex;flex-direction:column;gap:9px">
-          ${editing ? `<input type="hidden" name="id" value="${esc(editing.id)}" />` : ''}
-          <input type="hidden" name="kind" value="${kind}" />
-
-          <div class="field">
-            <label>${esc(tr.provPresetLabel)}</label>
-            <div class="preset-grid">
-              ${allKinds
-                .map((k) => {
-                  const mg = providerMonogram(k);
-                  const shortLabel =
-                    k === 'gemini'
-                      ? 'Gemini'
-                      : k === 'openrouter'
-                        ? 'OpenRouter'
-                        : k === 'deepseek'
-                          ? 'DeepSeek'
-                          : k === 'openai'
-                            ? 'OpenAI'
-                            : k === 'anthropic'
-                              ? 'Anthropic'
-                              : k === 'groq'
-                                ? 'Groq'
-                                : 'Custom';
-                  return `
-                    <button type="button" class="preset-pill${k === kind ? ' is-active' : ''}" data-action="pick-provider-kind" data-kind="${k}">
-                      <span class="prov-monogram" style="width:19px;height:19px;font-size:8.5px;border-radius:5px;background:color-mix(in srgb, ${mg.accent} 20%, transparent);color:${mg.accent}">${esc(mg.code)}</span>
-                      <span>${shortLabel}</span>
-                    </button>
-                  `;
-                })
-                .join('')}
-            </div>
-          </div>
-
-          <div class="field-help">${esc(tr.provQuickHint)}</div>
-
-          <div class="form-grid">
-            <div class="field is-full">
-              <label>${esc(tr.provBaseUrl)}</label>
-              <input class="ql-input ql-mono" name="baseUrl" value="${esc(editing?.baseUrl || preset?.defaultBaseUrl || '')}" placeholder="https://api.example.com" required />
-            </div>
-
-            <div class="field is-full">
-              <label>${esc(tr.provApiKey)}${editing?.hasKey ? ` (${esc(tr.provApiKeyKeep)}: ${esc(editing.keyMask)} — ${esc(tr.provApiKeyKeepHint)})` : ''}</label>
-              <input class="ql-input ql-mono" type="password" name="apiKey" autocomplete="off" placeholder="${esc(preset?.keyHint || 'sk-...')}" ${editing?.hasKey || kind === 'custom' ? '' : 'required'} />
-              <span class="field-help">${esc(tr.provVaultNote)}</span>
-            </div>
-          </div>
-
-          ${
-            supportsAgyGw
-              ? `
-                <label class="checkbox-row" style="align-items:flex-start;padding:7px 9px;border-radius:var(--radius-xs);background:var(--surface-muted)">
-                  <input type="checkbox" name="activateInAntigravity" style="margin-top:2px" ${!editing || d.antigravityGateway?.activeProviderId === editing.id ? 'checked' : ''} />
-                  <span style="display:flex;flex-direction:column;gap:1px">
-                    <strong style="color:var(--text-primary);font-size:11.5px">${esc(tr.provUseInAgyLabel)}</strong>
-                    <span class="field-help">${esc(tr.provUseInAgyHelp)}</span>
-                  </span>
-                </label>
-              `
-              : kind === 'anthropic'
-                ? `<div class="field-help">${esc(tr.agyGwAnthropicHint)}</div>`
-                : ''
-          }
-
-          <details class="ql-advanced"${hasAdvancedValues ? ' open' : ''}>
-            <summary>${esc(tr.provAdvancedToggle)}</summary>
-            <div class="form-grid" style="margin-top:9px">
-              ${
-                preset
-                  ? `<div class="field is-full"><div class="field-help">${esc(locale === 'en' ? preset.notesEn : preset.notesVi)}</div></div>`
-                  : ''
-              }
-
-              <div class="field is-full">
-                <label>${esc(tr.provDisplayName)}</label>
-                <input class="ql-input" name="name" value="${esc(editing?.name || '')}" placeholder="${esc(tr.provDisplayPlaceholder)}" />
-              </div>
-
-              ${
-                supportsAgyGw
-                  ? `
-                    <div class="field is-full">
-                      <label>${esc(tr.provDefaultModel)}</label>
-                      <input class="ql-input ql-mono" name="defaultModelId" value="${esc(existingDefaultModel)}" placeholder="${esc(tr.provDefaultModelPlaceholder)}" />
-                    </div>
-                  `
-                  : ''
-              }
-
-              ${
-                preset?.supportsAdminUsageApi
-                  ? `
-                    <div class="field is-full">
-                      <label>${esc(tr.provAdminKey)}</label>
-                      <input class="ql-input ql-mono" type="password" name="adminKey" autocomplete="off" placeholder="${kind === 'anthropic' ? 'sk-ant-admin-...' : 'sk-admin-...'}" />
-                    </div>
-                  `
-                  : ''
-              }
-
-              ${
-                preset?.tierPresets
-                  ? `
-                    <div class="field is-full">
-                      <label>${esc(tr.provTierPreset)}</label>
-                      <select class="ql-select" name="tierPreset">
-                        <option value="">${esc(tr.provTierNone)}</option>
-                        ${preset.tierPresets
-                          .map(
-                            (tp) =>
-                              `<option value="${esc(tp.id)}" ${editing?.tierPreset === tp.id ? 'selected' : ''}>${esc(tp.label)}</option>`
-                          )
-                          .join('')}
-                      </select>
-                    </div>
-                  `
-                  : ''
-              }
-
-              <div class="field">
-                <label>${esc(tr.provBudget)}</label>
-                <input class="ql-input" type="number" step="0.5" min="0" name="monthlyBudgetUsd" value="${editing?.monthlyBudgetUsd ?? ''}" placeholder="${esc(tr.provBudgetPlaceholder)}" />
-              </div>
-              <div class="field">
-                <label>${esc(tr.provRpm)}</label>
-                <input class="ql-input" type="number" min="1" name="rpmLimit" value="${editing?.rpmLimit ?? ''}" />
-              </div>
-              <div class="field">
-                <label>${esc(tr.provTpm)}</label>
-                <input class="ql-input" type="number" min="1" name="tpmLimit" value="${editing?.tpmLimit ?? ''}" />
-              </div>
-              <div class="field">
-                <label>${esc(tr.provRpd)}</label>
-                <input class="ql-input" type="number" min="1" name="rpdLimit" value="${editing?.rpdLimit ?? ''}" />
-              </div>
-
-              ${
-                kind === 'custom'
-                  ? `
-                    <div class="field">
-                      <label>${esc(tr.provAuthHeader)}</label>
-                      <input class="ql-input ql-mono" name="authHeader" value="${esc(editing?.authHeader || 'Authorization')}" />
-                    </div>
-                    <div class="field">
-                      <label>${esc(tr.provAuthPrefix)}</label>
-                      <input class="ql-input ql-mono" name="authPrefix" value="${esc(editing?.authPrefix ?? 'Bearer ')}" />
-                    </div>
-                    <div class="field">
-                      <label>${esc(tr.provCustomBalPath)}</label>
-                      <input class="ql-input ql-mono" name="customBalancePath" value="${esc(editing?.customBalancePath || '')}" placeholder="/v1/balance" />
-                    </div>
-                    <div class="field">
-                      <label>${esc(tr.provCustomBalJson)}</label>
-                      <input class="ql-input ql-mono" name="customBalanceJsonPath" value="${esc(editing?.customBalanceJsonPath || '')}" placeholder="data.balance" />
-                    </div>
-                    <div class="field is-full">
-                      <label class="checkbox-row">
-                        <input type="checkbox" name="allowLocalhost" ${editing?.allowLocalhost ? 'checked' : ''} />
-                        <span>${esc(tr.provAllowLocalhost)}</span>
-                      </label>
-                    </div>
-                  `
-                  : ''
-              }
-            </div>
-          </details>
-
-          <div class="modal-foot">
-            <button type="button" class="btn" data-action="close-modal">${esc(tr.cancel)}</button>
-            <button type="submit" class="btn btn-primary">${icon('check', 13)} ${esc(!editing && supportsAgyGw ? tr.provSaveActivate : tr.provSave)}</button>
-          </div>
-        </form>
-      </div>
-    </div>
-  `;
+  const view = {
+    orca: bridge.host === 'orca',
+    planDraft: state.planDraft,
+    syncingAll: state.syncingAll,
+    syncingId: state.syncingProviderId,
+    openEnv: state.expandedEnvIds,
+  };
+  return renderSettings(d, view, numbers(d));
 }
 
 // ---------------------------------------------------------------------------
@@ -1932,16 +724,18 @@ function render(): void {
   if (state.dashboard) {
     const d = state.dashboard;
     const tab = state.activeTab;
+    state.held = contextPick(state.usage.board, Date.now(), state.held, '');
     const body =
-      tab === 'overview' ? renderOverviewTab(d) : tab === 'analytics' ? renderAnalyticsTab(d) : tab === 'steps' ? renderStepsTab(d) : renderApisTab(d) + renderSettingsTab(d);
+      tab === 'overview' ? renderOverviewTab(d) : tab === 'analytics' ? renderStatsTab(d) : tab === 'steps' ? renderTurnsTab(d) : renderSettingsTab(d);
     root.className = 'app-shell';
-    html = `${renderTopDeck(d)}<main class="viewport-stage" data-key="tab-${tab}">${body}</main>${renderModal(d)}`;
+    html = `${renderTopDeck(d)}<main class="viewport-stage" data-key="tab-${tab}">${body}</main>${renderModal(state.modal, d, state.providerPresets)}`;
   }
   if (html === drawn) return;
   drawn = html;
   const next = document.createElement('template');
   next.innerHTML = html;
-  morph(root, next.content);
+  patch(root, next.content);
+  showPoint();
   bindDynamicInputs();
 }
 
@@ -1962,22 +756,17 @@ function bindDynamicInputs(): void {
     void refreshSystem();
   });
 
-  const searchEl = unbound<HTMLInputElement>('ql-step-search');
-  if (searchEl) {
-    searchEl.addEventListener('input', () => {
-      state.stepSearch = searchEl.value;
-      render();
-    });
-  }
+  const modelSelect = unbound<HTMLSelectElement>('ql-model-filter');
+  modelSelect?.addEventListener('change', () => {
+    state.stepModel = modelSelect.value;
+    render();
+  });
 
   const planSelect = unbound<HTMLSelectElement>('ql-plan-preset');
-  if (planSelect && state.dashboard) {
-    planSelect.addEventListener('change', () => {
-      if (!state.dashboard) return;
-      state.dashboard.settings.planPreset = planSelect.value;
-      render();
-    });
-  }
+  planSelect?.addEventListener('change', () => {
+    state.planDraft = planSelect.value;
+    render();
+  });
 
   const calForm = unbound<HTMLFormElement>('ql-calibrate-form');
   if (calForm) {
@@ -2008,7 +797,7 @@ function bindDynamicInputs(): void {
         ...state.dashboard!.settings.fxRates,
         ...(Number.isFinite(vndRate) && vndRate > 0 ? { VND: vndRate } : {}),
       };
-      const patch: Record<string, unknown> = {
+      const changes: Record<string, unknown> = {
         locale: String(fd.get('locale')),
         currency: String(fd.get('currency')),
         planPreset: String(fd.get('planPreset')),
@@ -2021,15 +810,17 @@ function bindDynamicInputs(): void {
         sourceFilter: state.sourceFilter,
       };
       if (fd.has('gemini5hBudgetUsd')) {
-        patch.customBudgets = {
+        changes.customBudgets = {
           gemini5hBudgetUsd: Math.max(0, Number(fd.get('gemini5hBudgetUsd')) || 0),
           geminiWeeklyBudgetUsd: Math.max(0, Number(fd.get('geminiWeeklyBudgetUsd')) || 0),
           thirdParty5hBudgetUsd: Math.max(0, Number(fd.get('thirdParty5hBudgetUsd')) || 0),
           thirdPartyWeeklyBudgetUsd: Math.max(0, Number(fd.get('thirdPartyWeeklyBudgetUsd')) || 0),
         };
       }
-      await callServer('ql_save_settings', patch);
-      showToast(getDict().toastSettingsSaved);
+      if (await callServer('ql_save_settings', changes)) {
+        state.planDraft = null;
+        showToast(getDict().toastSettingsSaved);
+      }
       render();
     });
   }
@@ -2104,6 +895,7 @@ document.addEventListener('click', async (ev) => {
   switch (action) {
     case 'switch-tab': {
       state.activeTab = tabOf(target.dataset.tab);
+      state.planDraft = null;
       render();
       document.querySelector(`[data-tab="${state.activeTab}"]`)?.scrollIntoView({ block: 'nearest' });
       break;
@@ -2117,6 +909,16 @@ document.addEventListener('click', async (ev) => {
       render();
       break;
     }
+    case 'pin-session': {
+      const id = target.dataset.id || '';
+      state.pinned = state.pinned === id ? '' : id;
+      render();
+      break;
+    }
+    case 'toggle-more':
+      state.stats.more = !state.stats.more;
+      render();
+      break;
     case 'toggle-empty-pools':
       state.showEmptyPools = !state.showEmptyPools;
       render();
@@ -2167,6 +969,7 @@ document.addEventListener('click', async (ev) => {
       if (kind && state.modal?.type === 'provider') {
         state.modal = { type: 'provider', editing: state.modal.editing, selectedKind: kind };
         render();
+        document.querySelector<HTMLElement>('.preset-pill.is-active')?.focus();
       }
       break;
     }
@@ -2282,19 +1085,15 @@ document.addEventListener('click', async (ev) => {
       const r = target.dataset.range as RangeId;
       if (r && r !== state.range) {
         state.range = r;
-        state.trendView = 'auto';
+        state.stats.more = false;
         await refreshDashboard();
       }
       break;
     }
-    case 'set-trend-view': {
-      const v = target.dataset.view as 'curve' | 'heatmap';
-      if (v) {
-        state.trendView = v;
-        render();
-      }
+    case 'set-trend-view':
+      state.stats.view = target.dataset.view as StatsState['view'];
+      render();
       break;
-    }
     case 'set-source': {
       const s = target.dataset.source as SourceFilter;
       if (s && s !== state.sourceFilter) {
@@ -2303,35 +1102,23 @@ document.addEventListener('click', async (ev) => {
       }
       break;
     }
-    case 'set-chart-metric': {
-      const m = target.dataset.metric as 'cost' | 'tokens';
-      if (m) {
-        state.chartMetric = m;
-        render();
-      }
-      break;
-    }
-    case 'set-rank-tab': {
-      const rt = target.dataset.rankTab as RankTabId;
-      if (rt) {
-        state.analyticsRankTab = rt;
-        render();
-      }
-      break;
-    }
-    case 'set-rank-sort': {
-      const rs = target.dataset.sort as RankSortId;
-      if (rs) {
-        state.analyticsSort = rs;
-        render();
-      }
-      break;
-    }
-    case 'set-anomaly': {
-      state.stepAnomaly = (target.dataset.anomaly || 'ALL') as 'ALL' | AnomalyCode;
+    case 'set-chart-metric':
+      state.stats.metric = target.dataset.metric as StatsState['metric'];
       render();
       break;
-    }
+    case 'set-rank-tab':
+      state.stats.rank = target.dataset.rankTab as StatsState['rank'];
+      state.stats.more = false;
+      render();
+      break;
+    case 'set-rank-sort':
+      state.stats.sort = target.dataset.sort as StatsState['sort'];
+      render();
+      break;
+    case 'set-anomaly':
+      state.stepFlag = target.dataset.anomaly as TurnsState['flag'];
+      render();
+      break;
     case 'toggle-step': {
       const sid = target.dataset.stepId || null;
       state.expandedStepId = state.expandedStepId === sid ? null : sid;
@@ -2402,46 +1189,77 @@ document.addEventListener('submit', (ev) => {
   render();
 });
 
-// Interactive pointer-following hover tooltip on Trend Area Chart
-document.addEventListener('mousemove', (ev) => {
-  const hit = (ev.target as Element | null)?.closest?.('.trend-hit') as SVGElement | null;
-  if (!hit) return;
-  const wrap = hit.closest('[data-trend-interactive]') as HTMLElement | null;
-  if (!wrap) return;
-  const line = wrap.querySelector('[data-trend-line]') as SVGElement | null;
-  const dot = wrap.querySelector('[data-trend-dot]') as SVGElement | null;
-  const tip = wrap.querySelector('[data-trend-tip]') as HTMLElement | null;
-  const x = hit.getAttribute('data-x') || '0';
-  const y = hit.getAttribute('data-y') || '0';
-  const xPct = Number(hit.getAttribute('data-xpct') || '50');
-  const text = hit.getAttribute('data-tip') || '';
-  if (line) {
-    line.setAttribute('x1', x);
-    line.setAttribute('x2', x);
-    line.style.opacity = '0.6';
+let pointAt = -1;
+
+function showPoint(): void {
+  const plot = document.querySelector<HTMLElement>('[data-plot]');
+  if (!plot) {
+    pointAt = -1;
+    return;
   }
-  if (dot) {
-    dot.setAttribute('cx', x);
-    dot.setAttribute('cy', y);
-    dot.style.opacity = '1';
+  const hit = plot.querySelectorAll<HTMLElement>('.plot-hit')[pointAt];
+  const { x = '0', y = '0', tip = '' } = hit?.dataset ?? {};
+  plot.classList.toggle('is-reading', Boolean(hit));
+  const line = plot.querySelector<HTMLElement>('[data-plot-cursor]')!;
+  const dot = plot.querySelector<HTMLElement>('[data-plot-dot]')!;
+  const box = plot.querySelector<HTMLElement>('[data-plot-tip]')!;
+  line.style.left = `${x}%`;
+  dot.style.left = `${x}%`;
+  dot.style.top = `${y}%`;
+  box.style.left = `${x}%`;
+  box.style.transform = `translateX(-${x}%)`;
+  if (box.textContent !== tip) box.textContent = tip;
+}
+
+function readPoint(next: number): void {
+  if (next === pointAt) return;
+  pointAt = next;
+  showPoint();
+}
+
+document.addEventListener('pointermove', (ev) => {
+  const over = ev.target as Element | null;
+  if (!over?.closest?.('.plot-area')) {
+    if (!document.activeElement?.closest('[data-plot]')) readPoint(-1);
+    return;
   }
-  if (tip) {
-    tip.textContent = text;
-    tip.style.left = `${Math.min(86, Math.max(14, xPct))}%`;
-    tip.classList.add('is-visible');
+  const hit = over.closest('.plot-hit');
+  if (hit) readPoint([...hit.parentElement!.querySelectorAll('.plot-hit')].indexOf(hit));
+});
+
+document.addEventListener('focusout', (ev) => {
+  if ((ev.target as Element).closest('[data-plot]')) readPoint(-1);
+});
+
+document.addEventListener('keydown', (ev) => {
+  const on = ev.target as HTMLElement;
+  if (ev.key === 'Escape') {
+    for (const menu of document.querySelectorAll('details.menu[open]')) menu.removeAttribute('open');
+    if (state.modal) {
+      state.modal = null;
+      render();
+    }
+    return;
+  }
+  if (on.matches('[data-plot]') && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) {
+    ev.preventDefault();
+    const last = on.querySelectorAll('.plot-hit').length - 1;
+    const from = pointAt < 0 ? last + (ev.key === 'ArrowLeft' ? 1 : 0) : pointAt;
+    readPoint(Math.min(last, Math.max(0, from + (ev.key === 'ArrowLeft' ? -1 : 1))));
+    return;
+  }
+  if (on.matches('tr[data-action]') && (ev.key === 'Enter' || ev.key === ' ')) {
+    ev.preventDefault();
+    on.click();
   }
 });
 
-document.addEventListener('mouseleave', (ev) => {
-  const wrap = (ev.target as Element | null)?.closest?.('[data-trend-interactive]') as HTMLElement | null;
-  if (!wrap) return;
-  const line = wrap.querySelector('[data-trend-line]') as SVGElement | null;
-  const dot = wrap.querySelector('[data-trend-dot]') as SVGElement | null;
-  const tip = wrap.querySelector('[data-trend-tip]') as HTMLElement | null;
-  if (line) line.style.opacity = '0';
-  if (dot) dot.style.opacity = '0';
-  if (tip) tip.classList.remove('is-visible');
-}, true);
+document.addEventListener('click', (ev) => {
+  const on = ev.target as Element;
+  for (const menu of document.querySelectorAll('details.menu[open]')) {
+    if (!menu.contains(on) || on.closest('.menu-list button')) menu.removeAttribute('open');
+  }
+});
 
 function isDashboardUnchanged(cur: DashboardPayload | null, incoming: DashboardPayload): boolean {
   if (!cur) return false;

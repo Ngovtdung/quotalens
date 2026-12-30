@@ -15,6 +15,22 @@ const UNITS: Array<[number, string]> = [
   [1e3, 'K'],
 ];
 
+export function esc(v: unknown): string {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const two = (n: number) => String(n).padStart(2, '0');
+
+export function clock(ms: number): string {
+  const d = new Date(ms);
+  return `${two(d.getHours())}:${two(d.getMinutes())} ${two(d.getDate())}/${two(d.getMonth() + 1)}`;
+}
+
 export function numberFormat({ en, currency, rate }: { en: boolean; currency: CurrencyCode; rate: number }): NumberFormat {
   const say = (n: number, min: number, max: number) =>
     n.toLocaleString(en ? 'en-US' : 'vi-VN', { minimumFractionDigits: min, maximumFractionDigits: max });

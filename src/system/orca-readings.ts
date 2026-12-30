@@ -70,8 +70,9 @@ function readSeries(series: Record<string, unknown>, nowMs: number): Limit[] {
   const seenAt = new Map<string, number>();
   const who = (l: Limit) => `${l.agent}|${l.account}`;
   for (const l of limits) seenAt.set(who(l), Math.max(seenAt.get(who(l)) ?? 0, l.readAt));
+  const usedUp = (l: Limit) => l.usedPct !== null && l.usedPct >= 100 && l.resetsAt !== null && l.resetsAt > nowMs;
   return limits.map((l) =>
-    l.usedPct !== null && nowMs - seenAt.get(who(l))! > STALE_MS
+    l.usedPct !== null && !usedUp(l) && nowMs - seenAt.get(who(l))! > STALE_MS
       ? { ...l, usedPct: null, status: 'unavailable', reason: `Số ghi lúc ${clock(l.readAt)}, quá 24 giờ chưa có số mới` }
       : l
   );

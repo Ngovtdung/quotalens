@@ -1,7 +1,7 @@
-import type { AgentLimits, Limit, UsageBoard, UsageCell } from '../system/types.js';
-import type { NumberFormat } from './format.js';
+import type { ActiveSession, AgentLimits, Limit, TurnRow, UsageBoard, UsageCell } from '../system/types.js';
+import { agentPill, agentShort } from './agents.js';
+import { clock, type NumberFormat } from './format.js';
 import { icon } from './icons.js';
-import { clock } from './system-view.js';
 
 export interface AccountBook {
   order: Record<string, string[]>;
@@ -23,15 +23,25 @@ export interface AccountUnit {
   extra: Limit[];
   status: AccountStatus;
   active: boolean;
+  readAt: number;
 }
 
 export interface MonitorView {
   board: UsageBoard | null;
+  error: string;
   now: number;
   book: AccountBook;
   open: Set<string>;
-  speed: number | null;
+  shown: ContextPick | null;
+  pinned: string;
+  warnPct: number;
+  dangerPct: number;
   en: boolean;
+}
+
+export interface ContextPick {
+  key: string;
+  turn: TurnRow;
 }
 
 export interface MonitorFormat extends NumberFormat {
@@ -39,12 +49,10 @@ export interface MonitorFormat extends NumberFormat {
 }
 
 export const NAME_MAX = 24;
-const LOW_PCT = 80;
-const DANGER_PCT = 95;
 const AGED_MS = 3_600_000;
 const LIVE_MS = 60_000;
 const LATE_MS = 120_000;
-const SHORT: Record<string, string> = { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex', copilot: 'Copilot', agy: 'agy' };
+const HOLD_MS = 120_000;
 const RANK: Record<AccountStatus['kind'], number> = { ok: 0, renewed: 0, low: 1, out: 2, none: 3 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -53,6 +61,8 @@ const accountKey = (g: Pick<AgentLimits, 'agent' | 'id'>) => `${g.agent}|${g.id}
 const live = (l: Limit, now: number) => l.usedPct !== null && (l.resetsAt === null || l.resetsAt > now);
 const passed = (l: Limit, now: number) => l.resetsAt !== null && l.resetsAt <= now;
 const folder = (dir: string) => dir.split(/[\\/]/).filter(Boolean).pop() || '';
+
+const orderOf = (book: Pick<AccountBook, 'order'>, agent: string): string[] => (Object.hasOwn(book.order, agent) ? book.order[agent] : []);
 
 export function readBook(raw: unknown): AccountBook {
   const book: AccountBook = { order: {}, names: {} };
@@ -70,8 +80,8 @@ export function numbered(book: AccountBook, groups: AgentLimits[]): AccountBook 
   const order = { ...book.order };
   let changed = false;
   for (const { agent, id } of [...groups].sort((a, b) => (a.id < b.id ? -1 : 1))) {
-    if (!id || id === 'default' || agent === 'api' || order[agent]?.includes(id)) continue;
-    order[agent] = [...(order[agent] || []), id];
+    if (!id || id === 'default' || agent === 'api' || orderOf({ order }, agent).includes(id)) continue;
+    order[agent] = [...orderOf({ order }, agent), id];
     changed = true;
   }
   return changed ? { ...book, order } : book;
@@ -86,10 +96,10 @@ export function renamed(book: AccountBook, key: string, name: string): AccountBo
 
 function plainName(g: AgentLimits, book: AccountBook, en: boolean): string {
   if (g.agent === 'api') return g.id ? g.account : g.label;
-  const short = Object.hasOwn(SHORT, g.agent) ? SHORT[g.agent] : g.label;
+  const short = agentShort(g.agent, g.label);
   if (!g.id) return short;
   if (g.id === 'default') return `${short} ${en ? 'default' : 'mặc định'}`;
-  return `${short} ${(book.order[g.agent] || []).indexOf(g.id) + 1 || ''}`.trim();
+  return `${short} ${orderOf(book, g.agent).indexOf(g.id) + 1 || ''}`.trim();
 }
 
 export const accountName = (g: AgentLimits, book: AccountBook, en: boolean): string =>
@@ -101,7 +111,11 @@ export function elapsedPct(l: Limit, now: number): number | null {
   return Math.round(Math.min(100, Math.max(0, pct)) * 10) / 10;
 }
 
-export function statusOf(limits: Limit[], now: number): AccountStatus {
+export function measuresLimit(board: UsageBoard | null, agent: string, now: number): boolean {
+  return Boolean(board?.overview.limits.some((g) => g.agent === agent && g.limits.some((l) => l.status === 'measured' && live(l, now))));
+}
+
+export function statusOf(limits: Limit[], now: number, warnPct: number): AccountStatus {
   const running = limits.filter((l) => live(l, now)).sort((a, b) => b.usedPct! - a.usedPct! || (b.resetsAt ?? 0) - (a.resetsAt ?? 0));
   const tight = running[0] || null;
   const full = running.filter((l) => l.usedPct! >= 100);
@@ -109,12 +123,12 @@ export function statusOf(limits: Limit[], now: number): AccountStatus {
     const resets = full.map((l) => l.resetsAt);
     return { kind: 'out', until: resets.includes(null) ? null : Math.max(...(resets as number[])), tight };
   }
-  if (tight) return { kind: tight.usedPct! >= LOW_PCT ? 'low' : 'ok', until: tight.resetsAt, tight };
+  if (tight) return { kind: tight.usedPct! >= warnPct ? 'low' : 'ok', until: tight.resetsAt, tight };
   const over = limits.filter((l) => passed(l, now)).map((l) => l.resetsAt!);
   return { kind: over.length > 0 ? 'renewed' : 'none', until: over.length > 0 ? Math.max(...over) : null, tight: null };
 }
 
-export function accountUnits(board: UsageBoard, now: number): { units: AccountUnit[]; silent: AgentLimits[] } {
+export function accountUnits(board: UsageBoard, now: number, warnPct: number): { units: AccountUnit[]; silent: AgentLimits[] } {
   const { limits: groups, latest } = board.overview;
   const units: AccountUnit[] = [];
   const silent: AgentLimits[] = [];
@@ -123,15 +137,16 @@ export function accountUnits(board: UsageBoard, now: number): { units: AccountUn
     const pools = [...new Set(group.limits.map((l) => l.pool))];
     const mains = pools.includes('') ? [''] : pools;
     const account = accountKey(group);
+    const readAt = Math.max(0, ...group.limits.map((l) => l.readAt));
     const own = mains
       .map((pool): AccountUnit => {
         const main = group.limits.filter((l) => l.pool === pool);
         const extra = pool === '' ? group.limits.filter((l) => l.pool !== '') : [];
-        return { key: `${account}|${pool}`, account, group, pool, main, extra, status: statusOf(main, now), active: false };
+        return { key: `${account}|${pool}`, account, group, pool, main, extra, status: statusOf(main, now, warnPct), active: false, readAt };
       })
       .filter((u) => u.status.kind !== 'none');
     if (own.length === 0 && group.renewedAt !== null) {
-      own.push({ key: `${account}|`, account, group, pool: '', main: [], extra: [], status: { kind: 'renewed', until: group.renewedAt, tight: null }, active: false });
+      own.push({ key: `${account}|`, account, group, pool: '', main: [], extra: [], status: { kind: 'renewed', until: group.renewedAt, tight: null }, active: false, readAt });
     }
     units.push(...own);
     if (own.length === 0 && (group.id || used.has(group.agent)) && group.agent !== 'agy') silent.push(group);
@@ -194,10 +209,28 @@ export function freshness(v: { board: UsageBoard | null; error: string; now: num
   return { text: age < 60_000 ? say('Vừa cập nhật', 'Just updated') : say(`Cập nhật ${ago(age, false)}`, `Updated ${ago(age, true)}`), late: false };
 }
 
-export function latestSession(board: UsageBoard | null, now: number): { name: string; agent: string; live: boolean } | null {
+const sessionKey = (s: Pick<ActiveSession, 'agent' | 'session'>) => `${s.agent}|${s.session}`;
+
+export function contextPick(board: UsageBoard | null, now: number, held: ContextPick | null, pinned: string): ContextPick | null {
   const latest = board?.overview.latest;
   if (!latest) return null;
-  return { name: folder(latest.turn.dir) || latest.session.slice(0, 8), agent: latest.label, live: now - latest.turn.ts < LIVE_MS };
+  const { active } = board.overview;
+  const fresh = (ts: number) => now - ts < HOLD_MS;
+  const session =
+    active.find((s) => sessionKey(s) === pinned) ||
+    active.find((s) => sessionKey(s) === held?.key && fresh(s.lastTs)) ||
+    active.find((s) => sessionKey(s) === sessionKey(latest));
+  if (!session) return { key: sessionKey(latest), turn: latest.turn };
+  const key = sessionKey(session);
+  const same = held?.key === key ? session.turns.find((t) => t.model === held.turn.model && fresh(t.ts)) : undefined;
+  return { key, turn: same || session.turns[0] || latest.turn };
+}
+
+export function sessionTitle(board: UsageBoard | null, pick: ContextPick | null, now: number): { name: string; agent: string; live: boolean } | null {
+  if (!board || !pick) return null;
+  const { turn } = pick;
+  const label = board.agents.find((a) => a.id === turn.agent)?.label || turn.agent;
+  return { name: folder(turn.dir) || turn.session.slice(0, 8), agent: label, live: now - turn.ts < LIVE_MS };
 }
 
 const windowName = (l: Limit, en: boolean) => {
@@ -212,7 +245,7 @@ function spark(points: number[]): string {
   const line = points.map((n, i) => `${((i / (points.length - 1)) * 100).toFixed(1)},${y(n).toFixed(1)}`).join(' ');
   return `<span class="tile-line"><svg viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><polyline points="${line}" /></svg><i style="top:${((y(points[points.length - 1]) / 24) * 100).toFixed(1)}%"></i></span>`;
 }
-const level = (pct: number) => (pct >= DANGER_PCT ? ' is-danger' : pct >= LOW_PCT ? ' is-warn' : '');
+const level = (pct: number, v: MonitorView) => (pct >= v.dangerPct ? ' is-danger' : pct >= v.warnPct ? ' is-warn' : '');
 const poolName = (pool: string, en: boolean) => (pool === 'Claude & GPT' && !en ? 'Claude và GPT' : pool);
 
 function tiles(v: MonitorView, b: UsageBoard, f: MonitorFormat): string {
@@ -222,34 +255,29 @@ function tiles(v: MonitorView, b: UsageBoard, f: MonitorFormat): string {
   const prompt = today.input + today.cacheRead + today.cacheWrite;
   const cache = prompt > 0 ? (today.cacheRead / prompt) * 100 : null;
   const unpriced = today.unpricedTurns > 0 ? say(`, thiếu ${f.count(today.unpricedTurns)} lượt chưa có giá`, `, ${f.count(today.unpricedTurns)} turns unpriced`) : '';
-  const tile = (label: string, value: string, unit: string, tone: string, title: string, points: number[]) => `
+  const tile = (label: string, value: string, tone: string, title: string, points: number[]) => `
     <div class="tile" title="${f.esc(title)}">
       <span class="tile-label">${label}</span>
-      <span class="tile-value${tone}">${value}${unit ? `<small>${unit}</small>` : ''}</span>
+      <span class="tile-value${tone}">${value}</span>
       ${points.length > 1 && points.some((n) => n > 0) ? spark(points) : ''}
     </div>`;
   const week = say('Đường nhỏ là 7 ngày gần đây.', 'The line shows the last 7 days.');
   return `
-    <section class="tiles">
+    <section class="tiles" data-key="tiles">
       ${tile(
         say('Tốn hôm nay', 'Cost today'),
         today.costUsd === null && today.turns > 0 ? say('chưa có giá', 'no price') : f.money(today.costUsd ?? 0),
         '',
-        '',
         `${say('Quy đổi theo giá API công bố, gói thuê bao không bị trừ số tiền này', 'Equivalent at list API prices, not charged to subscriptions')}${unpriced}. ${week}`,
         daily((c) => c.costUsd ?? 0)
       )}
-      ${tile(say('Token hôm nay', 'Tokens today'), f.tokens(today.tokens), '', '', `${f.count(today.turns)} ${say('lượt, cộng mọi agent', 'turns, all agents')}. ${week}`, daily((c) => c.tokens))}
-      ${tile('Cache', cache === null ? '—' : f.pct(cache), '', cache !== null && cache >= 80 ? ' is-ok' : '', `${say('Phần đầu vào hôm nay lấy lại từ cache', 'Share of today’s input served from cache')}. ${week}`, weekCache.map((n) => n ?? 0))}
-      ${
-        v.speed === null
-          ? tile(say('Lượt hôm nay', 'Turns today'), f.count(today.turns), '', '', `${say('Số lượt gọi, cộng mọi agent', 'Model calls, all agents')}. ${week}`, daily((c) => c.turns))
-          : tile(say('Tốc độ', 'Speed'), f.count(v.speed), 'tok/s', '', say('Ước tính, chỉ có ở Antigravity và API qua proxy', 'Estimated, only Antigravity and proxied API'), [])
-      }
+      ${tile(say('Token hôm nay', 'Tokens today'), f.tokens(today.tokens), '', `${f.count(today.turns)} ${say('lượt, cộng mọi agent', 'turns, all agents')}. ${week}`, daily((c) => c.tokens))}
+      ${tile('Cache', cache === null ? '—' : f.pct(cache), cache !== null && cache >= 80 ? ' is-ok' : '', `${say('Phần đầu vào hôm nay lấy lại từ cache', 'Share of today’s input served from cache')}. ${week}`, weekCache.map((n) => n ?? 0))}
+      ${tile(say('Lượt hôm nay', 'Turns today'), f.count(today.turns), '', `${say('Số lượt gọi, cộng mọi agent', 'Model calls, all agents')}. ${week}`, daily((c) => c.turns))}
     </section>`;
 }
 
-function limitLine(l: Limit, v: MonitorView, f: MonitorFormat): string {
+function limitLine(l: Limit, readAt: number, v: MonitorView, f: MonitorFormat): string {
   const say = (vi: string, en: string) => (v.en ? en : vi);
   const name = [poolName(l.pool === 'Gemini' || l.pool === 'Claude & GPT' ? '' : l.pool, v.en), windowName(l, v.en)].filter(Boolean).join(' ');
   const row = (right: string, bar: string, title: string) => `
@@ -263,7 +291,7 @@ function limitLine(l: Limit, v: MonitorView, f: MonitorFormat): string {
   }
   const pct = l.usedPct!;
   const time = elapsedPct(l, v.now);
-  const aged = v.now - l.readAt >= AGED_MS;
+  const aged = pct < 100 && v.now - readAt >= AGED_MS;
   const how = l.status === 'estimated' ? say('Ước tính', 'Estimated') : say('Đo thật', 'Measured');
   const title = [
     `${how}, ${say('số ghi lúc', 'read at')} ${clock(l.readAt)}`,
@@ -271,14 +299,14 @@ function limitLine(l: Limit, v: MonitorView, f: MonitorFormat): string {
     l.reason,
   ].filter(Boolean).join('. ');
   const right = [
-    aged ? say(`số từ ${ago(v.now - l.readAt, false)}`, `read ${ago(v.now - l.readAt, true)}`) : '',
+    aged ? say(`số từ ${ago(v.now - readAt, false)}`, `read ${ago(v.now - readAt, true)}`) : '',
     l.status === 'estimated' ? say('ước tính', 'estimated') : '',
     l.resetsAt === null ? '' : say(`hồi sau ${span(l.resetsAt - v.now, false)}`, `resets in ${span(l.resetsAt - v.now, true)}`),
-    `${say('đã dùng', 'used')} <strong class="${level(pct).trim()}">${f.pct(pct)}</strong>`,
+    `${say('đã dùng', 'used')} <strong class="${level(pct, v).trim()}">${f.pct(pct)}</strong>`,
   ].filter(Boolean).join(', ');
   return row(
     right,
-    `<div class="bar" role="meter" aria-label="${f.esc(name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i class="bar-fill${level(pct)}" style="width:${pct}%"></i>${time === null ? '' : `<b class="bar-time" style="left:${Math.min(99.5, time)}%"></b>`}</div>`,
+    `<div class="bar" role="meter" aria-label="${f.esc(name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i class="bar-fill${level(pct, v)}" style="width:${pct}%"></i>${time === null ? '' : `<b class="bar-time" style="left:${Math.min(99.5, time)}%"></b>`}</div>`,
     title
   );
 }
@@ -296,9 +324,9 @@ function account(u: AccountUnit, v: MonitorView, f: MonitorFormat): string {
   const say = (vi: string, en: string) => (v.en ? en : vi);
   const opened = v.open.has(u.key);
   const { tight, kind } = u.status;
-  const aged = kind !== 'out' && tight && v.now - tight.readAt >= AGED_MS ? old(v.now - tight.readAt, v.en) : '';
-  const tone = kind === 'out' ? ' is-danger' : kind === 'low' ? (tight!.usedPct! >= DANGER_PCT ? ' is-danger' : ' is-warn') : '';
-  const lines = u.active || opened ? `<div class="acct-lines">${[...u.main, ...u.extra].map((l) => limitLine(l, v, f)).join('')}</div>` : '';
+  const aged = kind !== 'out' && tight && v.now - u.readAt >= AGED_MS ? old(v.now - u.readAt, v.en) : '';
+  const tone = kind === 'out' ? ' is-danger' : kind === 'low' ? (tight!.usedPct! >= v.dangerPct ? ' is-danger' : ' is-warn') : '';
+  const lines = u.active || opened ? `<div class="acct-lines">${[...u.main, ...u.extra].map((l) => limitLine(l, u.readAt, v, f)).join('')}</div>` : '';
   const rename = opened
     ? `<form class="acct-form" data-form="rename-account" data-id="${f.esc(u.account)}">
         <input class="ql-input" name="name" maxlength="${NAME_MAX}" aria-label="${say('Tên tài khoản', 'Account name')}" value="${f.esc(v.book.names[u.account] || '')}" placeholder="${f.esc(plainName(u.group, v.book, v.en))}" />
@@ -319,7 +347,7 @@ function account(u: AccountUnit, v: MonitorView, f: MonitorFormat): string {
 
 function limits(v: MonitorView, b: UsageBoard, f: MonitorFormat): string {
   const say = (vi: string, en: string) => (v.en ? en : vi);
-  const { units, silent } = accountUnits(b, v.now);
+  const { units, silent } = accountUnits(b, v.now, v.warnPct);
   const opened = v.open.has('silent');
   const hint = say('Vạch nhỏ trên thanh là thời gian đã trôi của cửa sổ. Thanh vượt vạch là đang dùng nhanh hơn nhịp.', 'The small tick is how much of the window has passed. A bar beyond the tick is burning faster than time.');
   return `
@@ -341,9 +369,8 @@ function limits(v: MonitorView, b: UsageBoard, f: MonitorFormat): string {
 
 function context(v: MonitorView, b: UsageBoard, f: MonitorFormat): string {
   const say = (vi: string, en: string) => (v.en ? en : vi);
-  const { latest } = b.overview;
-  if (!latest) return '';
-  const { turn } = latest;
+  if (!v.shown) return '';
+  const { turn } = v.shown;
   const used = turn.input + turn.cacheRead + turn.cacheWrite;
   const limit = turn.contextLimit;
   const whole = Math.max(limit ?? 0, used + turn.output, 1);
@@ -365,13 +392,14 @@ function context(v: MonitorView, b: UsageBoard, f: MonitorFormat): string {
 function running(v: MonitorView, b: UsageBoard, f: MonitorFormat): string {
   const rows = b.overview.active.filter((s) => v.now - s.lastTs < 600_000);
   if (rows.length === 0) return '';
+  const say = (vi: string, en: string) => (v.en ? en : vi);
   return `
     <section class="panel" data-key="running">
       <h2 class="mon-title">${icon('zap', 15)}<span>${v.en ? 'Running' : 'Đang chạy'}</span></h2>
       <ul class="run-list">${rows
         .map((s) => {
-          const short = Object.hasOwn(SHORT, s.agent) ? SHORT[s.agent] : s.label;
-          return `<li data-key="${f.esc(`${s.agent}|${s.session}`)}"><span class="pill run-agent" style="--tone:var(--agent-${f.esc(s.agent.replace(/[^a-z]/gi, ''))}, var(--text-muted))" title="${f.esc(s.label)}">${f.esc(short)}</span><strong title="${f.esc(s.dir)}">${f.esc(folder(s.dir) || s.session.slice(0, 8))}</strong><span class="run-model">${f.esc(s.model)}</span><time>${ago(v.now - s.lastTs, v.en)}</time></li>`;
+          const key = sessionKey(s);
+          return `<li data-key="${f.esc(key)}"><button type="button" class="run-row${v.shown?.key === key ? ' is-shown' : ''}" data-action="pin-session" data-id="${f.esc(key)}" aria-pressed="${v.pinned === key}" title="${v.pinned === key ? say('Bấm lại để về tự động', 'Press again to follow automatically') : say('Bấm để xem ngữ cảnh phiên này', 'Show this session’s context')}">${agentPill(s.agent, s.label, f.esc)}<strong title="${f.esc(s.dir)}">${f.esc(folder(s.dir) || s.session.slice(0, 8))}</strong><span class="run-model">${f.esc(s.model)}</span><time>${ago(v.now - s.lastTs, v.en)}</time></button></li>`;
         })
         .join('')}</ul>
     </section>`;
@@ -380,13 +408,15 @@ function running(v: MonitorView, b: UsageBoard, f: MonitorFormat): string {
 export function renderMonitor(v: MonitorView, f: MonitorFormat): string {
   const b = v.board;
   const pct = b && b.scanning.totalBytes > 0 ? ` ${Math.floor((b.scanning.doneBytes / b.scanning.totalBytes) * 100)}%` : '';
-  const reading = `<section class="panel mon-reading" role="status"><span class="ql-spinner" aria-hidden="true"></span>${v.en ? 'Reading figures' : 'Đang đọc số liệu'}${pct}</section>`;
-  if (!b) return `<div class="mon">${reading}</div>`;
+  const reading = `<section class="panel mon-reading" data-key="reading" role="status"><span class="ql-spinner" aria-hidden="true"></span>${v.en ? 'Reading figures' : 'Đang đọc số liệu'}${pct}</section>`;
+  const failed = `<section class="panel mon-reading is-late" role="alert">${icon('alertTriangle', 14)}<span>${v.en ? 'Cannot read figures' : 'Không đọc được số liệu'}: ${f.esc(v.error)}. ${v.en ? 'Trying again every 15 seconds.' : 'Tự thử lại mỗi 15 giây.'}</span></section>`;
+  if (!b && v.error) return `<div class="mon" data-key="mon">${failed}</div>`;
+  if (!b) return `<div class="mon" data-key="mon">${reading}</div>`;
   const ready = b.lastScan || b.scanOff;
   return `
-    <div class="mon">
+    <div class="mon" data-key="mon">
       ${ready ? tiles(v, b, f) : reading}
       ${limits(v, b, f)}
-      <div class="mon-side">${ready ? context(v, b, f) + running(v, b, f) : ''}</div>
+      <div class="mon-side" data-key="side">${ready ? context(v, b, f) + running(v, b, f) : ''}</div>
     </div>`;
 }

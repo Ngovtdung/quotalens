@@ -1682,7 +1682,7 @@ textarea {
 
 .chip.is-active,
 .chip-select.is-active {
-  background: var(--accent-soft);
+  background-color: color-mix(in srgb, var(--accent-primary) 16%, var(--surface-card));
   color: var(--active-accent);
   font-weight: 600;
 }
